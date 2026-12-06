@@ -186,16 +186,34 @@ jobs:
             echo "Release ${TAG} already exists on ${GITHUB_REPOSITORY}; skipping."
             exit 0
           fi
-          UPSTREAM_NOTES=$(gh release view "${TAG}" --repo "${UPSTREAM_REPO}" --json body -q .body 2>/dev/null || true)
-          {
-            echo "> Auto-synced fork release from \`${UPSTREAM_REPO}\` with local customizations preserved (Pure Style, Obsidian Prism Effort Slider, Sidebar Unread Dot)."
-            echo ""
-            if [ -n "${UPSTREAM_NOTES}" ]; then
-              echo "${UPSTREAM_NOTES}"
-            else
-              echo "Synced upstream changes to \`${TAG}\` and passed full test suite."
-            fi
-          } > /tmp/release-notes.md
+          export UPSTREAM_NOTES=$(gh release view "${TAG}" --repo "${UPSTREAM_REPO}" --json body -q .body 2>/dev/null || true)
+          node -e '
+            const fs = require("node:fs");
+            const zhCustom = [
+              "### 本分支定制改动",
+              "- **仿 Codex 极简界面与输入框（Pure Style）**：精简侧边栏、仿 Codex 卡片式输入框、6 套调色盘主题、侧边栏额度仪表及输入框上下文 / 最近回复摘要卡片",
+              "- **模型选择框与 Obsidian Prism 推理等级滑块**：移除闪电标、圆球悬停微放大与平滑拖拽阻尼、弹窗固定在模型按钮上方不左右漂移、直接平铺 Orchestrator 规划选项",
+              "- **侧边栏未读提醒优化**：后台完成的对话显示深色圆点标记，点击对话即刻消除未读状态",
+              "- **精简界面干扰**：移除桌宠与运行特效功能"
+            ].join("\n");
+            const enCustom = [
+              "### Fork Customizations",
+              "- **Codex-inspired Pure UI & Composer**: refined sidebar rail, Codex-style card composer, 6 color palettes, sidebar quota gauge, and composer context / last-answer summary card",
+              "- **Redesigned Model Picker & Obsidian Prism Effort Slider**: lightning icon removed, subtle knob hover growth with smooth drag damping, fixed popup anchor above the model button, and flattened Orchestrator planner options",
+              "- **Sidebar Unread Dot Indicator**: solid dark circular dot for completed background conversations with instant click-to-dismiss",
+              "- **Distraction-free UI**: removed desktop pet and running effect features"
+            ].join("\n");
+            const upstream = (process.env.UPSTREAM_NOTES || "").replace(/\r\n?/g, "\n").trim();
+            let out;
+            if (/^##\s+中文更新说明\s*$/im.test(upstream) && /^##\s+English Release Notes\s*$/im.test(upstream)) {
+              out = upstream
+                .replace(/(^##\s+中文更新说明\s*$)/im, "$1\n\n" + zhCustom)
+                .replace(/(^##\s+English Release Notes\s*$)/im, "$1\n\n" + enCustom);
+            } else {
+              out = "## 中文更新说明\n\n" + zhCustom + (upstream ? "\n\n### 上游更新\n" + upstream : "") + "\n\n---\n\n## English Release Notes\n\n" + enCustom;
+            }
+            fs.writeFileSync("/tmp/release-notes.md", out + "\n");
+          '
           gh release create "${TAG}" \
             "dist/agy-powertools-v${VERSION}.bundle.gz" \
             "dist/agy-powertools-v${VERSION}.bundle.gz.sha256" \
