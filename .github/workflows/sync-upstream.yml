@@ -1,0 +1,206 @@
+name: Sync Upstream & Auto-Release
+
+on:
+  schedule:
+    # Check upstream every 6 hours
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: 'Build and publish GitHub Release even if already up to date with upstream'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+env:
+  UPSTREAM_REPO: WhiteBr1ck/agy-powertools
+  UPSTREAM_BRANCH: main
+
+jobs:
+  sync:
+    name: Sync from WhiteBr1ck/agy-powertools
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream main (without tags)
+        id: fetch
+        run: |
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "${UPSTREAM_BRANCH}" --no-tags
+          UPSTREAM_SHA=$(git rev-parse "upstream/${UPSTREAM_BRANCH}")
+          UPSTREAM_SHORT=$(git rev-parse --short "upstream/${UPSTREAM_BRANCH}")
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+          echo "upstream_short=${UPSTREAM_SHORT}" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "${UPSTREAM_SHA}" HEAD; then
+            echo "up_to_date=true" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with ${UPSTREAM_REPO}@${UPSTREAM_SHORT}."
+          else
+            echo "up_to_date=false" >> "$GITHUB_OUTPUT"
+            echo "Upstream has new commits up to ${UPSTREAM_SHORT}."
+          fi
+
+      - name: Check if upstream modifies workflows
+        id: workflow_check
+        if: steps.fetch.outputs.up_to_date == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_SHORT: ${{ steps.fetch.outputs.upstream_short }}
+        run: |
+          BASE=$(git merge-base HEAD "upstream/${UPSTREAM_BRANCH}")
+          WORKFLOW_CHANGES=$(git diff --name-only "${BASE}..upstream/${UPSTREAM_BRANCH}" -- .github/workflows/ || true)
+          if [ -n "${WORKFLOW_CHANGES}" ]; then
+            echo "touches_workflows=true" >> "$GITHUB_OUTPUT"
+            TITLE="Upstream sync requires manual merge (workflow changes @ ${UPSTREAM_SHORT})"
+            EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number -q '.[0].number' || true)
+            if [ -z "${EXISTING}" ]; then
+              gh issue create --repo "${GITHUB_REPOSITORY}" \
+                --title "${TITLE}" \
+                --body "$(printf 'Upstream `%s@%s` modified workflow files under `.github/workflows/`, which `GITHUB_TOKEN` cannot push automatically:\n\n```\n%s\n```\n\nRun locally to merge:\n```bash\ngit fetch upstream main --no-tags\ngit merge upstream/main\ngit push origin main\n```' "${UPSTREAM_REPO}" "${UPSTREAM_SHORT}" "${WORKFLOW_CHANGES}")"
+            fi
+          else
+            echo "touches_workflows=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Attempt clean merge from upstream
+        id: merge
+        if: steps.fetch.outputs.up_to_date == 'false' && steps.workflow_check.outputs.touches_workflows == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_SHORT: ${{ steps.fetch.outputs.upstream_short }}
+        run: |
+          set +e
+          git merge --no-edit "upstream/${UPSTREAM_BRANCH}"
+          MERGE_EXIT=$?
+          set -e
+          if [ "${MERGE_EXIT}" -ne 0 ]; then
+            CONFLICTS=$(git diff --name-only --diff-filter=U)
+            git merge --abort || true
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            TITLE="Upstream sync conflict @ ${UPSTREAM_SHORT}"
+            EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number -q '.[0].number' || true)
+            if [ -z "${EXISTING}" ]; then
+              gh issue create --repo "${GITHUB_REPOSITORY}" \
+                --title "${TITLE}" \
+                --body "$(printf 'Automatic merge from `%s@%s` encountered conflicts in:\n\n```\n%s\n```\n\n`main` was left untouched. Resolve locally with:\n```bash\ngit fetch upstream main --no-tags\ngit merge upstream/main\n# resolve conflicts, run npm test\ngit push origin main\n```' "${UPSTREAM_REPO}" "${UPSTREAM_SHORT}" "${CONFLICTS}")"
+            fi
+            exit 0
+          fi
+          # Ensure project.json keeps pointing to this fork for built-in updates
+          node -e "
+            const fs = require('node:fs');
+            const p = JSON.parse(fs.readFileSync('project.json', 'utf8'));
+            const expected = 'https://github.com/' + process.env.GITHUB_REPOSITORY;
+            if (p.githubUrl !== expected) {
+              p.githubUrl = expected;
+              fs.writeFileSync('project.json', JSON.stringify(p, null, 2) + '\n');
+            }
+          "
+          if ! git diff --quiet project.json; then
+            git add project.json
+            git commit --amend --no-edit
+          fi
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies, run tests, and build release bundle
+        id: verify
+        if: steps.merge.outputs.merged == 'true' || (inputs.force_release == true)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_SHORT: ${{ steps.fetch.outputs.upstream_short }}
+        run: |
+          npm ci
+          set +e
+          npm test > /tmp/sync-test.log 2>&1
+          TEST_EXIT=$?
+          if [ "${TEST_EXIT}" -eq 0 ]; then
+            node scripts/build-release.mjs > /tmp/sync-build.log 2>&1
+            BUILD_EXIT=$?
+          else
+            BUILD_EXIT=1
+          fi
+          set -e
+          if [ "${TEST_EXIT}" -ne 0 ] || [ "${BUILD_EXIT}" -ne 0 ]; then
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "=== Test/Build Failure Output ==="
+            tail -n 120 /tmp/sync-test.log || true
+            cat /tmp/sync-build.log 2>/dev/null || true
+            if [ "${{ steps.merge.outputs.merged }}" = "true" ]; then
+              BRANCH="sync/upstream-${UPSTREAM_SHORT}"
+              git push --force origin "HEAD:refs/heads/${BRANCH}"
+              TAIL_LOG=$(tail -n 60 /tmp/sync-test.log || true)
+              gh pr create --repo "${GITHUB_REPOSITORY}" \
+                --base main --head "${BRANCH}" --draft \
+                --title "chore: upstream sync @ ${UPSTREAM_SHORT} (tests failed)" \
+                --body "$(printf 'Merged `%s@%s` cleanly without git conflicts, but CI verification failed.\n\n<details><summary>Last 60 lines of test output</summary>\n\n```\n%s\n```\n</details>' "${UPSTREAM_REPO}" "${UPSTREAM_SHORT}" "${TAIL_LOG}")" \
+              || gh issue create --repo "${GITHUB_REPOSITORY}" \
+                --title "Upstream sync test failure @ ${UPSTREAM_SHORT}" \
+                --body "$(printf 'Merged `%s@%s` cleanly on branch `%s`, but tests/build failed. Inspect branch `%s` and workflow run logs.' "${UPSTREAM_REPO}" "${UPSTREAM_SHORT}" "${BRANCH}" "${BRANCH}")"
+            fi
+            exit 1
+          fi
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+          VERSION=$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          cat /tmp/sync-build.log
+
+      - name: Push verified merge to main
+        if: steps.merge.outputs.merged == 'true' && steps.verify.outputs.passed == 'true'
+        run: |
+          git push origin HEAD:main
+
+      - name: Publish GitHub Release for Fork updater
+        if: steps.verify.outputs.passed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.verify.outputs.version }}
+        run: |
+          TAG="v${VERSION}"
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists on ${GITHUB_REPOSITORY}; skipping."
+            exit 0
+          fi
+          UPSTREAM_NOTES=$(gh release view "${TAG}" --repo "${UPSTREAM_REPO}" --json body -q .body 2>/dev/null || true)
+          {
+            echo "> Auto-synced fork release from \`${UPSTREAM_REPO}\` with local customizations preserved (Pure Style, Obsidian Prism Effort Slider, Sidebar Unread Dot)."
+            echo ""
+            if [ -n "${UPSTREAM_NOTES}" ]; then
+              echo "${UPSTREAM_NOTES}"
+            else
+              echo "Synced upstream changes to \`${TAG}\` and passed full test suite."
+            fi
+          } > /tmp/release-notes.md
+          gh release create "${TAG}" \
+            "dist/agy-powertools-v${VERSION}.bundle.gz" \
+            "dist/agy-powertools-v${VERSION}.bundle.gz.sha256" \
+            "dist/agy-powertools-v${VERSION}.zip" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target main \
+            --title "${TAG}" \
+            --notes-file /tmp/release-notes.md
