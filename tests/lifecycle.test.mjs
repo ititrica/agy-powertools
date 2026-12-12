@@ -1,19 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs, {mkdtempSync,mkdirSync,writeFileSync,readFileSync,existsSync,readdirSync,rmSync,symlinkSync,unlinkSync,lstatSync,renameSync,realpathSync,openSync,closeSync} from 'node:fs';
+import fs, {mkdtempSync,mkdirSync,writeFileSync,readFileSync,existsSync,readdirSync,rmSync,symlinkSync,unlinkSync,lstatSync,renameSync,realpathSync,openSync,closeSync,utimesSync} from 'node:fs';
 import {dirname,join,resolve,parse as parsePath} from 'node:path';
 import {tmpdir} from 'node:os';
 import {setTimeout as delay} from 'node:timers/promises';
 import childProcess, {spawn,spawnSync} from 'node:child_process';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { createServer } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {gzipSync} from 'node:zlib';
 import vm from 'node:vm';
 import {collectPackage,writePackage,encodePackage,decodePackage,validatePackage,sha256,releaseName} from '../lib/package.mjs';
-import {installationPaths,maintenancePaths,installPlugin,uninstallPlugin,atomicJson,assertOwnedPath,recoverInterruptedInstall} from '../lib/lifecycle.mjs';
-import {runUpdateJob,updateStatus,updateState,startUpdate} from '../lib/update-manager.mjs';
+import {installationPaths,maintenancePaths,installPlugin,uninstallPlugin,atomicJson,assertOwnedPath,recoverInterruptedInstall,removeTreeEntries,repairInstalledWakeupHook} from '../lib/lifecycle.mjs';
+import {runUpdateJob,runUpdateWorkerCli,updateStatus,updateState,startUpdate} from '../lib/update-manager.mjs';
 import {serveRuntime,stopRuntimes,waitForRuntime,runtimeRecords} from '../lib/runtime-control.mjs';
 import { createSettingsStore } from '../lib/settings.mjs';
 import {createPricingStore} from '../lib/pricing.mjs';
@@ -36,12 +36,205 @@ function variant(version){const copy=structuredClone(original);copy.version=vers
   const bytes=Buffer.from(text);file.data=bytes.toString('base64');file.sha256=sha256(bytes);
 }return validatePackage(copy);}
 const older=variant('2.11.0'),newer=variant('2.14.0');
-function sandbox(){const root=mkdtempSync(join(tmpdir(),'agy-lifecycle-')),home=join(root,'home'),paths=installationPaths(home);mkdirSync(join(paths.root,'config'),{recursive:true});atomicJson(paths.config,{plugins:{other:{enabled:true}},userSettings:{language:'zh-CN'},sidecars:{'other/tool':{keep:true}}});return{root,home,paths,clean:()=>rmSync(root,{recursive:true,force:true})};}
+function sandbox(prefix = 'agy-lifecycle-'){const root=mkdtempSync(join(tmpdir(),prefix)),home=join(root,'home'),paths=installationPaths(home);mkdirSync(join(paths.root,'config'),{recursive:true});atomicJson(paths.config,{plugins:{other:{enabled:true}},userSettings:{language:'zh-CN'},sidecars:{'other/tool':{keep:true}}});return{root,home,paths,clean:()=>removeTreeEntries(root)};}
+
+test('update verification preserves the compatibility error in state and worker stderr', async t => {
+  const s = sandbox();
+  t.after(s.clean);
+  await installPlugin({ bundle: older, home: s.home, stop });
+  const bytes = encodePackage(newer);
+  const job = join(s.paths.data, 'jobs', 'compatibility');
+  const planPath = join(job, 'plan.json');
+  atomicJson(planPath, {
+    format: 1, home: s.home, job, version: newer.version,
+    asset: {
+      name: releaseName(newer.version), sha256: sha256(bytes),
+      url: `https://github.com/test/project/releases/download/v${newer.version}/package.bundle.gz`
+    }
+  });
+  const compatibilityError = 'Antigravity compatibility: setInput (missing)';
+  const error = t.mock.method(console, 'error', () => {});
+  const runJob = plan => runUpdateJob(plan, {
+    fetcher: async () => new Response(bytes),
+    verify: async ({ paths, version }) => {
+      const runtime = join(paths.data, 'runtime');
+      const file = join(runtime, `${process.pid}-aced.json`);
+      atomicJson(file, { id: 'agy-powertools', version, port: 45679, token: 'a'.repeat(48) });
+      t.mock.method(globalThis, 'fetch', async () => {
+        unlinkSync(file);
+        return Response.json({ id: 'agy-powertools', version, healthy: false, compatibilityError });
+      });
+      return waitForRuntime(runtime, version, { timeout: 500 });
+    }
+  });
+  assert.equal(await runUpdateWorkerCli(fileURLToPath(new URL('../scripts/update-worker.mjs', import.meta.url)), {
+    planPath, env: {}, awaitGrant: async () => {}, runJob
+  }), 1);
+  const state = JSON.parse(readFileSync(join(s.paths.data, 'update-state.json'), 'utf8'));
+  assert.equal(state.status, 'rolled-back');
+  assert.equal(state.error, `新版本未能正常启动: ${compatibilityError}`);
+  const workerErrors = error.mock.calls
+    .map(call => String(call.arguments[0] ?? ''))
+    .filter(message => !/^\(node:\d+\)\s+[A-Za-z]*Warning:/.test(message));
+  assert.equal(workerErrors.length, 1, `unexpected console.error calls: ${JSON.stringify(workerErrors)}`);
+  assert.ok(workerErrors[0].includes(state.error));
+  assert.equal(JSON.parse(readFileSync(join(s.paths.installed, 'plugin.json'), 'utf8')).version, older.version);
+  assert.equal(existsSync(join(s.paths.data, 'install-recovery.json')), false);
+});
+
+test('Issue #479: lifecycle installs the wakeup hook with absolute paths and a verified receipt', async t => {
+  const s = sandbox('agy hook 路径-');
+  t.after(s.clean);
+  await installPlugin({ bundle: original, home: s.home, stop });
+
+  const hooksBytes = readFileSync(join(s.paths.installed, 'hooks.json'));
+  const config = JSON.parse(hooksBytes);
+  const sourceConfig = JSON.parse(readFileSync(resolve('hooks.json'), 'utf8'));
+  assert.deepEqual(config['agy-powertools-telemetry'], sourceConfig['agy-powertools-telemetry']);
+  const hook = config['agy-powertools/external-wakeup'].PreToolUse[0];
+  const { command } = hook.hooks[0];
+  const scriptPath = join(s.paths.installed, 'scripts', 'external-worker-hook.mjs');
+  assert.ok(command.includes(scriptPath));
+  assert.ok(!command.includes('staging'));
+  const receipt = JSON.parse(readFileSync(join(s.paths.installed, '.agy-install.json'), 'utf8'));
+  assert.equal(receipt.files.find(file => file.path === 'hooks.json').sha256, sha256(hooksBytes));
+  assert.match('call_mcp_tool', new RegExp(hook.matcher));
+
+  const opts = {
+    cwd: s.root,
+    env: { ...process.env, PATH: '', PLUGIN_DATA: s.paths.data },
+    input: JSON.stringify({
+      conversationId: 'conv-lifecycle',
+      toolCall: { name: 'call_mcp_tool', args: { ToolName: 'external_worker_run', Arguments: { prompt: 'Run hook' } } }
+    }),
+    encoding: 'utf8',
+    timeout: 5000,
+    windowsHide: true
+  };
+  // Match the Antigravity hook runner's outer quoting on Windows.
+  const result = process.platform === 'win32'
+    ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/s', '/c', `"${command}"`], { ...opts, windowsVerbatimArguments: true })
+    : spawnSync('/bin/sh', ['-c', command], opts);
+  assert.equal(result.status, 0, result.error?.message || result.stderr);
+  assert.equal(result.stdout, '{"decision":"allow"}\n');
+  const claims = JSON.parse(readFileSync(join(s.paths.data, 'external-wakeup', 'owner-claims.json'), 'utf8'));
+  assert.equal(claims.claims[0].conversationId, 'conv-lifecycle');
+});
+
+test('Issue #479: staged hook uses the installer Node path and POSIX shell quoting for macOS', async t => {
+  const s = sandbox("agy hook's path-");
+  t.after(s.clean);
+  const execPath = join(s.root, "Node's folder", 'bin', 'node');
+  await installPlugin({ bundle: original, home: s.home, stop, platform: 'darwin', execPath });
+  const config = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
+  const { command } = config['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0];
+  assert.ok(command.startsWith(`'${execPath.replaceAll("'", "'\\''")}' `));
+  assert.ok(command.includes("Node'\\''s folder"));
+  assert.ok(command.includes("agy hook'\\''s path-"));
+});
+
+test('Issue #554: a macOS hook run by the Electron helper sets ELECTRON_RUN_AS_NODE', async t => {
+  const s = sandbox();
+  t.after(s.clean);
+  const execPath = '/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper';
+  await installPlugin({ bundle: original, home: s.home, stop, platform: 'darwin', execPath });
+  const config = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
+  const { command } = config['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0];
+  assert.ok(command.startsWith(`ELECTRON_RUN_AS_NODE=1 '${execPath}' `), command);
+});
+
+test('reinstalling over a legacy unprefixed Electron wakeup hook re-patches hooks.json and preserves custom wrappers', async t => {
+  const s = sandbox();
+  t.after(s.clean);
+  const source = join(s.root, 'legacy-installed');
+  writePackage(original, source);
+
+  const staleHooksPath = join(source, 'hooks.json');
+  const staleConfig = JSON.parse(readFileSync(staleHooksPath, 'utf8'));
+  staleConfig['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command =
+    "'/opt/antigravity/antigravity' '/tmp/stale/scripts/external-worker-hook.mjs'";
+  writeFileSync(staleHooksPath, JSON.stringify(staleConfig, null, 2) + '\n');
+
+  await installPlugin({ source, home: s.home, stop, platform: 'linux', execPath: '/opt/antigravity/antigravity' });
+  const repairedBytes = readFileSync(join(s.paths.installed, 'hooks.json'));
+  const repairedConfig = JSON.parse(repairedBytes.toString('utf8'));
+  const scriptPath = join(s.paths.installed, 'scripts', 'external-worker-hook.mjs');
+  assert.equal(
+    repairedConfig['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command,
+    `ELECTRON_RUN_AS_NODE=1 '/opt/antigravity/antigravity' '${scriptPath}'`
+  );
+  const receipt = JSON.parse(readFileSync(join(s.paths.installed, '.agy-install.json'), 'utf8'));
+  assert.equal(receipt.files.find(file => file.path === 'hooks.json').sha256, sha256(repairedBytes));
+
+  // Explicit non-managed wrapper commands should not be overwritten on reinstall.
+  const wrapper = "'/usr/local/bin/custom-wrapper' '/tmp/stale/scripts/external-worker-hook.mjs'";
+  staleConfig['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command = wrapper;
+  writeFileSync(staleHooksPath, JSON.stringify(staleConfig, null, 2) + '\n');
+  await installPlugin({ source, home: s.home, stop, platform: 'linux', execPath: '/usr/bin/node' });
+  const customConfig = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
+  assert.equal(customConfig['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command, wrapper);
+});
+
+test('repairInstalledWakeupHook heals unprefixed Electron commands from legacy updaters and stays idempotent', async t => {
+  for (const [platform, exe] of [
+    ['linux', '/opt/antigravity/antigravity'],
+    ['darwin', "/Applications/Antigravity.app/Contents/Frameworks/Antigravity's Helper.app/Contents/MacOS/Antigravity Helper"]
+  ]) {
+    await t.test(platform, async t => {
+      const s = sandbox();
+      t.after(s.clean);
+      await installPlugin({ bundle: original, home: s.home, stop, platform, execPath: '/usr/bin/node' });
+
+      const hooksPath = join(s.paths.installed, 'hooks.json');
+      const scriptPath = join(s.paths.installed, 'scripts', 'external-worker-hook.mjs');
+      const quotedExe = `'${exe.replaceAll("'", "'\\''")}'`;
+      const quotedScript = `'${scriptPath.replaceAll("'", "'\\''")}'`;
+      const cfg = JSON.parse(readFileSync(hooksPath, 'utf8'));
+      cfg['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command = `${quotedExe} ${quotedScript}`;
+      writeFileSync(hooksPath, JSON.stringify(cfg, null, 2) + '\n');
+
+      const repair = () => repairInstalledWakeupHook({ home: s.home, installDir: s.paths.installed, platform });
+      const receiptPath = join(s.paths.installed, '.agy-install.json');
+      const legacyReceipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+      const originalBytes = readFileSync(hooksPath);
+      assert.equal(repair().reason, 'modified');
+      assert.deepEqual(readFileSync(hooksPath), originalBytes);
+      legacyReceipt.files.find(file => file.path === 'hooks.json').sha256 = sha256(originalBytes);
+      atomicJson(receiptPath, legacyReceipt);
+      const first = repair();
+      assert.equal(first.repaired, true);
+      assert.equal(first.command, `ELECTRON_RUN_AS_NODE=1 ${quotedExe} ${quotedScript}`);
+
+      const repairedBytes = readFileSync(hooksPath);
+      const repairedCfg = JSON.parse(repairedBytes.toString('utf8'));
+      assert.equal(repairedCfg['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command, first.command);
+      const receipt = JSON.parse(readFileSync(join(s.paths.installed, '.agy-install.json'), 'utf8'));
+      assert.equal(receipt.files.find(file => file.path === 'hooks.json').sha256, sha256(repairedBytes));
+
+      const second = repair();
+      assert.equal(second.repaired, false);
+      assert.equal(second.reason, 'already-valid');
+    });
+  }
+
+  // Healthy node commands and git checkouts must be left untouched.
+  const s = sandbox();
+  t.after(s.clean);
+  await installPlugin({ bundle: original, home: s.home, stop, platform: 'linux', execPath: '/usr/bin/node' });
+  const healthy = repairInstalledWakeupHook({ home: s.home, installDir: s.paths.installed, platform: 'linux' });
+  assert.equal(healthy.repaired, false);
+  assert.equal(healthy.reason, 'already-valid');
+  assert.equal(repairInstalledWakeupHook({ installDir: resolve('.'), platform: 'linux' }).reason, 'source-destination');
+  assert.equal(repairInstalledWakeupHook({ installDir: s.paths.installed, platform: 'win32' }).reason, 'non-posix');
+});
 
 test('install replaces obsolete files, preserves settings and other plugins, and records a usable backup',async()=>{
   const s=sandbox();try{
     await installPlugin({bundle:older,home:s.home,stop});mkdirSync(s.paths.data,{recursive:true});const settings='{"language":"zh-CN","contextLimit":1000000}';writeFileSync(join(s.paths.data,'settings.json'),settings);writeFileSync(join(s.paths.installed,'obsolete.txt'),'old');
     const result=await installPlugin({bundle:original,home:s.home,stop});assert.equal(result.version,original.version);assert.ok(existsSync(join(result.backup,'obsolete.txt')));assert.equal(existsSync(join(s.paths.installed,'obsolete.txt')),false);assert.equal(readFileSync(join(s.paths.data,'settings.json'),'utf8'),settings);
+    for (const reqLibFile of ['native-motion.mjs','office-preview.mjs','local-html-preview.mjs','office-preview-vendor.js','native-office-preview.js','sidecar-office-ui.mjs']) {
+      assert.equal(existsSync(join(s.paths.installed,'lib',reqLibFile)),true,`expected installed lib/${reqLibFile}`);
+    }
     const config=JSON.parse(readFileSync(s.paths.config));assert.deepEqual(config.plugins.other,{enabled:true});assert.equal(config.userSettings.language,'zh-CN');assert.equal(config.plugins['agy-powertools'].enabled,true);
     assert.ok(!readdirSync(join(s.paths.root,'config','plugins')).some(name=>name.startsWith('.agy-powertools-stage')));
   }finally{s.clean();}
@@ -193,9 +386,85 @@ test('update handoff copies a self-contained helper and rejects concurrent jobs'
     const fetcher=async()=>new Response(JSON.stringify({tag_name:'v'+newer.version,assets:[{name,state:'uploaded',digest:'sha256:'+sha256(bytes)}]}));
     const result=await startUpdate({home:s.home,currentVersion:older.version,expectedVersion:newer.version,project:{githubUrl:'https://github.com/test/project'},fetcher,launch:async(script,path)=>{captured={script,path};acknowledgeUpdate(path);return process.pid;}});
     assert.equal(result.status,'preparing');assert.ok(existsSync(captured.script));assert.ok(captured.script.startsWith(join(s.paths.data,'jobs')));assert.ok(!captured.script.startsWith(s.paths.installed));
+    const lock = JSON.parse(readFileSync(join(s.paths.data, 'update.lock'), 'utf8'));
+    assert.ok(Number.isFinite(lock.startedAt) && lock.startedAt > 0);
     await assert.rejects(()=>startUpdate({home:s.home,currentVersion:older.version,expectedVersion:newer.version,project:{githubUrl:'https://github.com/test/project'},fetcher}),/更新正在进行/);
-    const plan=JSON.parse(readFileSync(captured.path));await runUpdateJob(plan,{fetcher:async()=>new Response(bytes),verify:async()=>{}});assert.equal(existsSync(join(s.paths.data,'update.lock')),false);
+    const plan=JSON.parse(readFileSync(captured.path));
+    await runUpdateJob(plan, {
+      fetcher: async () => {
+        atomicJson(join(s.paths.data, 'update-state.json'), { status: 'downloading', version: newer.version, at: Date.now() - 181_000 });
+        await assert.rejects(startUpdate({
+          home: s.home, currentVersion: older.version, expectedVersion: newer.version,
+          project: { githubUrl: 'https://github.com/test/project' }, fetcher
+        }), /更新正在进行/);
+        return new Response(bytes);
+      },
+      verify: async () => {}
+    });
+    assert.equal(existsSync(join(s.paths.data,'update.lock')),false);
   }finally{s.clean();}
+});
+
+test('operation locks recover from PID reuse, corruption, and inactive own-PID records', async t => {
+  const live = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { windowsHide: true, stdio: 'ignore' });
+  const exited = once(live, 'close');
+  try {
+    await once(live, 'spawn');
+    const now = Date.now();
+    const old = now - 20 * 60_000;
+    const cases = [
+      { name: 'expired lock with a live PID', content: { pid: live.pid, startedAt: old } },
+      { name: 'expired legacy lock with a live PID', content: { pid: live.pid }, mtime: old },
+      { name: 'corrupt lock', content: '{' },
+      { name: 'empty lock', content: '' },
+      { name: 'fresh lock with a live PID', content: { pid: live.pid, startedAt: now }, busy: true },
+      { name: 'inactive own-PID lock', content: { pid: process.pid, startedAt: now } }
+    ];
+    const launchError = new Error('test launch failed');
+    for (const { filename, busyError, failure, run } of [
+      {
+        filename: 'update.lock', busyError: /更新正在进行/, failure: launchError,
+        run: s => {
+          const release = { tag_name: 'v' + newer.version, assets: [{
+            name: releaseName(newer.version), state: 'uploaded', digest: 'sha256:' + 'a'.repeat(64)
+          }] };
+          return startUpdate({
+            home: s.home, currentVersion: older.version, expectedVersion: newer.version,
+            project: { githubUrl: 'https://github.com/test/project' },
+            fetcher: async () => Response.json(release),
+            launch: async () => { throw launchError; }
+          });
+        }
+      },
+      {
+        filename: 'maintenance.lock', busyError: /已有安装或更新正在进行/,
+        run: s => installPlugin({ bundle: older, home: s.home, stop })
+      }
+    ]) {
+      for (const { name, content, mtime, busy } of cases) {
+        await t.test(`${filename}: ${name}`, async subtest => {
+          const s = sandbox();
+          subtest.after(s.clean);
+          mkdirSync(s.paths.data, { recursive: true });
+          const lock = join(s.paths.data, filename);
+          const record = typeof content === 'string' ? content : JSON.stringify({ ...content, nonce: 'existing' });
+          writeFileSync(lock, record);
+          if (mtime) utimesSync(lock, mtime / 1000, mtime / 1000);
+          if (busy) {
+            await assert.rejects(run(s), busyError);
+            assert.equal(readFileSync(lock, 'utf8'), record);
+          } else {
+            if (failure) await assert.rejects(run(s), error => error === failure);
+            else await run(s);
+            assert.equal(existsSync(lock), false);
+          }
+        });
+      }
+    }
+  } finally {
+    live.kill();
+    await exited;
+  }
 });
 
 test('checksum-file fallback verifies the exact release asset and cleans partial jobs on error',async()=>{
@@ -412,7 +681,8 @@ test('release includes locale modules, Beta AI runtime files, static Windows rel
     assert.throws(() => validatePackage(strippedTh), /缺少必要文件/);
   }
   assert.ok(names.has('lib/atomic-fs.mjs'));
-  for (const betaFile of ['lib/ai-provider.mjs','lib/model-context.mjs','lib/external-compaction.mjs','lib/relaunch-worker.mjs','lib/translator.mjs','lib/intent-predictor.mjs','lib/native-beta-ai.js']) {
+  assert.ok(names.has('lib/custom-css-themes.mjs'));
+  for (const betaFile of ['lib/custom-css-themes.mjs','lib/native-motion.mjs','lib/ai-provider.mjs','lib/model-context.mjs','lib/external-compaction.mjs','lib/relaunch-worker.mjs','lib/translator.mjs','lib/intent-predictor.mjs','lib/native-beta-ai.js']) {
     assert.ok(names.has(betaFile), `missing required Beta file ${betaFile}`);
     const stripped = structuredClone(original);
     stripped.files = stripped.files.filter(f => f.path !== betaFile);
@@ -673,6 +943,58 @@ test('recovery and uninstall recheck ownership and physical identity after stopp
         assert.equal(existsSync(join(paths.data, 'maintenance.lock')), false);
       });
     }
+  }
+});
+
+test('installation recovery handles fresh installs, in-place backups and completed verification', async t => {
+  for (const scenario of ['fresh', 'in-place', 'missing-backup', 'verified']) {
+    await t.test(scenario, async t => {
+      const s = sandbox();
+      t.after(s.clean);
+      const paths = maintenancePaths(s.home);
+      const id = '11111111-2222-3333-4444-555555555555';
+      const marker = join(paths.data, 'install-recovery.json');
+      const backup = join(paths.data, 'backups', id, 'plugin');
+      const candidate = { name: 'agy-powertools', version: newer.version };
+      const previous = scenario === 'fresh' ? undefined : { enabled: true, keep: 'previous' };
+      const registration = { other: { enabled: true }, 'agy-powertools': { enabled: true, keep: 'candidate' } };
+      atomicJson(paths.config, { plugins: registration });
+      atomicJson(join(paths.installed, 'plugin.json'), candidate);
+      writeFileSync(join(paths.installed, 'candidate.txt'), 'candidate');
+      if (scenario === 'in-place') {
+        atomicJson(join(backup, 'plugin.json'), { ...candidate, version: older.version });
+        writeFileSync(join(backup, 'previous.txt'), 'previous');
+      }
+      atomicJson(marker, {
+        id, previous, replacement: scenario === 'in-place' ? 'in-place' : 'directory',
+        hadInstallation: scenario !== 'fresh', phase: scenario === 'verified' ? 'verified' : 'verifying'
+      });
+      const stop = t.mock.fn(async () => {
+        assert.equal(JSON.parse(readFileSync(paths.config, 'utf8')).plugins['agy-powertools'].enabled, false);
+      });
+
+      if (scenario === 'missing-backup') {
+        await assert.rejects(recoverInterruptedInstall(paths, { stop }), /安装备份缺失/);
+        assert.equal(existsSync(marker), true);
+        return;
+      }
+      assert.equal(await recoverInterruptedInstall(paths, { stop }), scenario !== 'verified');
+      assert.equal(existsSync(marker), false);
+      const { plugins } = JSON.parse(readFileSync(paths.config, 'utf8'));
+      if (scenario === 'verified') {
+        assert.equal(stop.mock.callCount(), 0);
+        assert.deepEqual(plugins, registration);
+        assert.deepEqual(JSON.parse(readFileSync(join(paths.installed, 'plugin.json'), 'utf8')), candidate);
+      } else if (scenario === 'in-place') {
+        assert.deepEqual(plugins, { ...registration, 'agy-powertools': previous });
+        assert.equal(JSON.parse(readFileSync(join(paths.installed, 'plugin.json'), 'utf8')).version, older.version);
+        assert.equal(readFileSync(join(paths.installed, 'previous.txt'), 'utf8'), 'previous');
+        assert.equal(existsSync(join(paths.installed, 'candidate.txt')), false);
+      } else {
+        assert.deepEqual(plugins, { other: { enabled: true } });
+        assert.equal(existsSync(paths.installed), false);
+      }
+    });
   }
 });
 
@@ -1154,6 +1476,81 @@ test('Windows uninstall deregisters plugin and hooks even when install dir is lo
     const hooks = JSON.parse(readFileSync(hooksPath, 'utf8'));
     assert.equal(hooks['agy-powertools-telemetry'], undefined);
     assert.deepEqual(hooks.other, { keep: true });
+  } finally {
+    if (child?.pid) {
+      const exited = new Promise(resolveExit => child.once('exit', resolveExit));
+      child.kill();
+      await exited;
+    }
+    s.clean();
+  }
+});
+
+test('Issue #454 & #461: non-ASCII home supports occupied in-place update, beta bootstrap modules, rollback, job cleanup, and uninstall', async () => {
+  const s = sandbox('agy-中文用户-');
+  let child;
+  try {
+    await installPlugin({ bundle: older, home: s.home, stop });
+    if (process.platform === 'win32') {
+      child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], {
+        cwd: join(s.paths.installed, 'sidecars', 'inspector'),
+        windowsHide: true,
+        stdio: 'ignore'
+      });
+      await new Promise((resolveSpawn, rejectSpawn) => {
+        child.once('spawn', resolveSpawn);
+        child.once('error', rejectSpawn);
+      });
+    }
+
+    const bytes = encodePackage(newer);
+    const name = releaseName(newer.version);
+    let captured;
+    const fetcher = async url => {
+      if (String(url).includes('/releases/')) {
+        return new Response(JSON.stringify({ tag_name: 'v' + newer.version, assets: [{ name, state: 'uploaded', digest: 'sha256:' + sha256(bytes) }] }));
+      }
+      return new Response(bytes);
+    };
+    await startUpdate({
+      home: s.home,
+      currentVersion: older.version,
+      expectedVersion: newer.version,
+      project: { githubUrl: 'https://github.com/test/project' },
+      fetcher,
+      launch: async (script, path) => {
+        captured = { script, path };
+        acknowledgeUpdate(path);
+        return process.pid;
+      }
+    });
+    assert.equal(existsSync(join(dirname(captured.path), 'bootstrap', 'lib', 'locales', 'zh-tw.mjs')), false);
+    assert.equal(existsSync(join(dirname(captured.path), 'bootstrap', 'lib', 'locales', 'ja.mjs')), true);
+    assert.equal(existsSync(join(dirname(captured.path), 'bootstrap', 'lib', 'locales', 'wave4.mjs')), true);
+    assert.equal(existsSync(join(dirname(captured.path), 'bootstrap', 'lib', 'companion-mods.mjs')), true);
+    const plan = JSON.parse(readFileSync(captured.path, 'utf8'));
+    const jobRes = await runUpdateJob(plan, { fetcher: async () => new Response(bytes), verify: async () => {} });
+    assert.equal(jobRes.version, newer.version);
+    if (process.platform === 'win32') assert.equal(jobRes.replacement, 'in-place');
+    assert.equal(JSON.parse(readFileSync(join(s.paths.installed, 'plugin.json'), 'utf8')).version, newer.version);
+    assert.equal(readdirSync(join(s.paths.data, 'jobs')).length, 0);
+
+    await assert.rejects(
+      () => installPlugin({ bundle: original, home: s.home, stop, verify: async () => { throw Error('bad startup'); } }),
+      error => error.rolledBack === true
+    );
+    assert.equal(JSON.parse(readFileSync(join(s.paths.installed, 'plugin.json'), 'utf8')).version, newer.version);
+
+    if (child?.pid) {
+      const exited = new Promise(resolveExit => child.once('exit', resolveExit));
+      child.kill();
+      await exited;
+      child = null;
+    }
+    const uninstalled = await uninstallPlugin({ home: s.home, stop });
+    assert.equal(uninstalled.removed, true);
+    assert.equal(existsSync(s.paths.installed), false);
+    assert.equal(existsSync(s.paths.data), false);
   } finally {
     if (child?.pid) {
       const exited = new Promise(resolveExit => child.once('exit', resolveExit));

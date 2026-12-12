@@ -3,6 +3,72 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
+test('quota adapter preserves Redux cache age and rejects failed entries and forced cache-only reads', async () => {
+  const groups = [{ displayName: 'Gemini Models', buckets: [] }];
+  const timestamp = 1_795_600_000_000;
+  let entry = { status: 'fulfilled', fulfilledTimeStamp: timestamp, data: { groups } };
+  const store = { getState: () => ({ modelQuotaApi: { queries: { all: entry } } }), dispatch() {} };
+  const element = { '__reactFiber$fixture': { tag: 10, memoizedProps: { value: { store } } } };
+  const context = vm.createContext({ document: { querySelector: () => element } });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+
+  const cached = await adapter.retrieveUserQuotaSummary();
+  assert.equal(cached.response.groups, groups);
+  assert.equal(cached.cached, true);
+  assert.equal(cached.fetchedAt, timestamp);
+  await assert.rejects(adapter.retrieveUserQuotaSummary({ forceRefresh: true }), /live quota service is unavailable/);
+
+  entry = { data: { groups } };
+  assert.equal((await adapter.retrieveUserQuotaSummary()).fetchedAt, null);
+  for (const failedEntry of [
+    { data: { groups, readFailed: true } },
+    { data: { groups }, readFailed: true },
+    { data: { groups }, status: 'rejected' },
+    { data: { groups }, error: { message: 'Previous quota read failed' } }
+  ]) {
+    entry = { ...failedEntry, fulfilledTimeStamp: timestamp };
+    for (const forceRefresh of [false, true]) {
+      await assert.rejects(adapter.retrieveUserQuotaSummary({ forceRefresh }), /quota cache read failed/);
+    }
+  }
+});
+
+test('sidebar title prefixes use the creation date and known project without updating the title', () => {
+  const createdTime = { seconds: new Date(2026, 11, 1, 12).getTime() / 1000 };
+  const state = {
+    projects: { projects: { 'sample-project': { name: 'Example project' } } },
+    trajectorySummaries: { summaries: {
+      a: { createdTime, annotations: { title: 'Write release notes' }, trajectoryMetadata: { projectId: 'sample-project' } },
+      b: { createdTime, summary: 'Check docs', trajectoryMetadata: { workspaceFolderAbsoluteUri: 'file:///example/Docs%20project' } },
+      c: { createdTime, summary: 'Review tests' },
+      d: { createdTime, summary: '12-01 Example project｜Already formatted' },
+      e: { createdTime, summary: 'Example project｜Retitle examples', trajectoryMetadata: { projectId: 'sample-project' } },
+      f: { lastModifiedTime: createdTime, summary: 'Missing creation date' },
+      g: { createdTime, summary: 'Not requested' }
+    } }
+  };
+  const store = { getState: () => state, dispatch: () => assert.fail('Display formatting must not write to the store') };
+  const element = { '__reactFiber$fixture': { tag: 10, memoizedProps: { value: { store } } } };
+  const context = vm.createContext({ document: { querySelector: () => element } });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+  assert.equal(typeof adapter.sidebarTitlePrefixes, 'function');
+  assert.equal(typeof adapter.switchAccountLoginToAuthCode, 'function');
+  assert.equal(typeof adapter.workspaceUri, 'function');
+  assert.equal(typeof adapter.workspaceUris, 'function');
+  assert.equal(typeof adapter.readComposerDraft, 'function');
+  const prefixes = adapter.sidebarTitlePrefixes(['a', 'b', 'c', 'd', 'e', 'f']);
+  assert.deepEqual(JSON.parse(JSON.stringify(Object.fromEntries(prefixes))), {
+    a: { date: '12-01', project: 'Example project' },
+    b: { date: '12-01', project: 'Docs project' },
+    c: { date: '12-01', project: '' },
+    e: { date: '12-01', project: '' }
+  });
+  assert.equal(state.trajectorySummaries.summaries.a.annotations.title, 'Write release notes');
+  assert.deepEqual(Object.fromEntries(adapter.sidebarTitlePrefixes(null)), {});
+});
+
 test('execution snapshot reads native lifecycle only for the requested conversation',()=>{
   let snapshot={conversationId:'current',status:2,turns:[{startStepIndex:7}],executorMetadata:{terminationReason:0}};
   const value={cascadeContext:{state:{agentStateProvider:{getState:()=>snapshot}}}};
@@ -1265,6 +1331,79 @@ test('createProjectsFromDroppedEntries creates git and plain folder projects, de
   assert.equal(createdCalls.length, 0);
 });
 
+test('inline edit ignores empty popup portals but leaves visible menus and IME keys alone', async t => {
+  const { JSDOM } = await import('jsdom');
+  const { window } = new JSDOM(`
+    <div data-testid="conversation-view">
+      <div data-testid="user-input-step"></div>
+      <footer><div data-testid="agent-input-box"><div contenteditable="true"></div></div></footer>
+    </div>
+    <div role="listbox"></div><div role="listbox"></div>`);
+  t.after(() => window.close());
+  const { document } = window;
+  const user = document.querySelector('[data-testid="user-input-step"]');
+  const input = document.querySelector('[data-testid="agent-input-box"]');
+  const editorRoot = input.firstElementChild;
+  const dock = input.parentNode;
+  const calls = [];
+  const editor = {
+    getEditorState: () => ({ toJSON: () => ({ root: { children: [{ text: editorRoot.textContent }] } }) }),
+    setEditorState: state => { editorRoot.textContent = state.root.children[0].text; }
+  };
+  const chat = {
+    stepHandler: { revertToIndex: async (_, index) => calls.push(['revert', index]) },
+    sendMessage: async payload => calls.push(['send', payload.items[0].chunk.value, payload.resend]),
+    inputBoxRef: { current: { lexicalRef: { current: editor } } }
+  };
+  user.__reactFiber$test = {
+    memoizedProps: { cascadeId: 'conversation', metadata: { index: 5 }, step: { items: [{ chunk: { case: 'text', value: 'old' } }] } },
+    return: { tag: 10, memoizedProps: { value: chat } }
+  };
+  const context = vm.createContext({
+    document, HU: metadata => metadata.index,
+    LN: items => JSON.stringify({ root: { children: [{ text: items[0].chunk.value }] } }),
+    IJ: (_, json) => JSON.parse(json)
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+  const press = (key, init) => !editorRoot.dispatchEvent(new window.KeyboardEvent('keydown', {
+    bubbles: true, cancelable: true, key, ...init
+  }));
+
+  editorRoot.textContent = 'bottom draft';
+  const edit = await adapter.beginEdit(user);
+  const menu = document.body.appendChild(document.createElement('div'));
+  menu.setAttribute('role', 'menu');
+  menu.getBoundingClientRect = () => ({ width: 120, height: 40 });
+  assert.equal(press('Enter'), false);
+  assert.equal(press('Escape'), false);
+  menu.hidden = true;
+  const option = document.querySelector('[role="listbox"]').appendChild(document.createElement('div'));
+  option.setAttribute('role', 'option');
+  option.getBoundingClientRect = () => ({ width: 100, height: 24 });
+  assert.equal(press('Enter'), false, 'a positioned option can extend outside a zero-sized listbox');
+  option.remove();
+  assert.equal(press('Enter', { isComposing: true }), false);
+  assert.equal(press('Escape', { keyCode: 229 }), false);
+  assert.equal(adapter.pendingEdit, edit);
+  assert.equal(press('Escape'), true);
+  assert.equal(adapter.pendingEdit, null);
+  assert.equal(input.parentNode, dock);
+  assert.equal(editorRoot.textContent, 'bottom draft');
+  assert.deepEqual(calls, []);
+
+  menu.remove();
+  await adapter.beginEdit(user);
+  editorRoot.textContent = 'updated';
+  assert.equal(press('Enter'), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [['revert', 4], ['send', 'updated', 'edit']]);
+  assert.equal(adapter.pendingEdit, null);
+  assert.equal(input.parentNode, dock);
+  assert.equal(document.querySelector('[data-agy-editor-slot]'), null);
+  assert.equal(editorRoot.textContent, 'bottom draft');
+});
+
 test('inline edit capture-phase Enter and Send click revert and resend directly even when sendUserCascadeMessage was never hooked, and authService exposes loginSession helpers (Issues #58 & #56)', async () => {
   const events = [];
   const hostListeners = new Map();
@@ -1580,6 +1719,177 @@ test('runtime option setters survive early boot before conversation service moun
   adapter.dispose();
 });
 
+test('PR #196 composer draft helpers resolve workspaceUri and propagate boolean failures in replaceComposerText and restoreComposerSnapshot', () => {
+  let currentState = {
+    toJSON: () => ({
+      root: {
+        type: 'root',
+        children: [
+          {
+            type: 'paragraph',
+            children: [
+              { type: 'text', text: 'Check ' },
+              { type: 'mention', mentionName: 'settings.mjs' },
+              { type: 'linebreak' },
+              { type: 'text', text: 'carefully' }
+            ]
+          },
+          {
+            type: 'paragraph',
+            children: [{ type: 'text', text: 'and run tests' }]
+          }
+        ]
+      }
+    })
+  };
+  let throwOnSet = false;
+  let returnFalseOnSet = false;
+  let throwOnParse = false;
+  let throwOnBuild = false;
+
+  const lexicalEditor = {
+    getEditorState: () => currentState,
+    setEditorState(next) {
+      if (throwOnSet) throw new Error('setEditorState failed');
+      if (returnFalseOnSet) return false;
+      currentState = next;
+      return true;
+    },
+    focus() {}
+  };
+
+  const summaries = {
+    'conv-1': {
+      trajectoryMetadata: {
+        workspaces: [{ workspaceFolderAbsoluteUri: 'file:///workspace/alpha' }]
+      }
+    },
+    'conv-proj': {
+      projectId: 'proj-2',
+      lastModifiedTime: { seconds: 200 },
+      trajectoryMetadata: {
+        projectId: 'proj-2',
+        workspaces: [{ workspaceFolderAbsoluteUri: 'file:///workspace/beta' }]
+      }
+    }
+  };
+  const reduxStore = {
+    getState: () => ({
+      trajectorySummaries: { summaries },
+      projects: { projects: { 'proj-3': { folderUri: 'file:///workspace/gamma' } } }
+    }),
+    dispatch() {}
+  };
+  const inputBoxEl = {
+    closest: () => inputBoxEl,
+    matches: () => false,
+    querySelector: () => null,
+    '__reactFiber$composer': {
+      tag: 10,
+      type: {},
+      memoizedProps: { value: { store: reduxStore } },
+      return: {
+        tag: 10,
+        type: {},
+        memoizedProps: {
+          value: {
+            inputBoxRef: { current: { lexicalRef: { current: lexicalEditor } } },
+            getLexicalEditor: () => lexicalEditor
+          }
+        },
+        return: null
+      }
+    }
+  };
+
+  const loc = { pathname: '/c/conv-1', search: '' };
+  const context = vm.createContext({
+    location: loc,
+    URLSearchParams,
+    document: {
+      activeElement: inputBoxEl,
+      querySelector: () => inputBoxEl,
+      querySelectorAll: () => [inputBoxEl]
+    },
+    LN(items) {
+      if (throwOnBuild) throw new Error('LN failed');
+      const text = items?.[0]?.chunk?.value ?? '';
+      return JSON.stringify({
+        root: {
+          type: 'root',
+          children: [{ type: 'paragraph', children: [{ type: 'text', text }] }]
+        }
+      });
+    },
+    IJ(_editor, serialized) {
+      if (throwOnParse) throw new Error('IJ parse failed');
+      const parsed = typeof serialized === 'string' ? JSON.parse(serialized) : serialized;
+      return { toJSON: () => parsed };
+    }
+  });
+
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+
+  // 1. workspaceUri resolution across explicit id, active /c/<id> route, and ?project=<id>
+  assert.equal(adapter.workspaceUri('conv-1'), 'file:///workspace/alpha');
+  assert.equal(adapter.workspaceUri(''), 'file:///workspace/alpha');
+  loc.pathname = '/';
+  loc.search = '?project=proj-2';
+  assert.equal(adapter.workspaceUri(''), 'file:///workspace/beta');
+  loc.search = '?project=proj-3';
+  assert.equal(adapter.workspaceUri(''), 'file:///workspace/gamma');
+  loc.search = '?project=unknown';
+  assert.equal(adapter.workspaceUri('missing'), '');
+
+  // 2. readComposerDraft reads text + Lexical snapshot cleanly
+  const initialDraft = adapter.readComposerDraft(inputBoxEl);
+  assert.equal(initialDraft.text, 'Check @settings.mjs\ncarefully\nand run tests');
+  assert.equal(typeof initialDraft.snapshot?.json, 'string');
+  assert.ok(initialDraft.snapshot?.state);
+
+  // 3. replaceComposerText succeeds when healthy and returns false (never true!) on write/binding failures
+  assert.equal(adapter.replaceComposerText('Enhanced prompt text', inputBoxEl), true);
+  assert.equal(adapter.readComposerDraft(inputBoxEl).text, 'Enhanced prompt text');
+
+  assert.equal(adapter.replaceComposerText(null, inputBoxEl), false);
+  throwOnSet = true;
+  assert.equal(adapter.replaceComposerText('Should fail set', inputBoxEl), false);
+  assert.equal(adapter.readComposerDraft(inputBoxEl).text, 'Enhanced prompt text');
+  throwOnSet = false;
+
+  returnFalseOnSet = true;
+  assert.equal(adapter.replaceComposerText('Should fail false return', inputBoxEl), false);
+  returnFalseOnSet = false;
+
+  throwOnParse = true;
+  assert.equal(adapter.replaceComposerText('Should fail IJ', inputBoxEl), false);
+  throwOnParse = false;
+
+  throwOnBuild = true;
+  assert.equal(adapter.replaceComposerText('Should fail LN', inputBoxEl), false);
+  throwOnBuild = false;
+
+  // 4. restoreComposerSnapshot returns false when Lexical snapshot apply fails (never swallows errors!)
+  throwOnParse = true;
+  assert.equal(adapter.restoreComposerSnapshot(initialDraft.snapshot, inputBoxEl), false);
+  assert.equal(adapter.readComposerDraft(inputBoxEl).text, 'Enhanced prompt text');
+  throwOnParse = false;
+
+  throwOnSet = true;
+  assert.equal(adapter.restoreComposerSnapshot(initialDraft.snapshot, inputBoxEl), false);
+  throwOnSet = false;
+
+  assert.equal(adapter.restoreComposerSnapshot({ text: 'plain only without lexical state' }, inputBoxEl), false);
+  assert.equal(adapter.restoreComposerSnapshot(null, inputBoxEl), false);
+
+  // Healthy restore brings back exact original rich draft (including @mention and linebreaks)
+  assert.equal(adapter.restoreComposerSnapshot(initialDraft.snapshot, inputBoxEl), true);
+  assert.equal(adapter.readComposerDraft(inputBoxEl).text, 'Check @settings.mjs\ncarefully\nand run tests');
+
+  adapter.dispose();
+});
+
 test('Issue #289: executionState tags /btw side questions separately from real subagents while preserving runningConversationIds and runningConversations (#252/#272)', () => {
   const source = readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8');
   const summaries = {
@@ -1790,4 +2100,343 @@ test('running conversations expose named real side questions with individual sta
   summaries['sq-run'].status = 1;
   summaries['sq-run'].terminationReason = 2;
   assert.deepEqual(Array.from(adapter.runningConversations()[0].sideQuestions, item => item.id), ['sq-wait']);
+});
+
+test('capabilities walks the React Fiber ancestor chain once per call', () => {
+  let queryCalls = 0;
+  let fiberReads = 0;
+  const reduxStore = {
+    getState: () => ({
+      userStatus: {
+        email: 'dev@example.com',
+        name: 'Dev',
+        userTier: { id: 'pro', name: 'Pro' },
+        cascadeModelConfigData: { clientModelConfigs: [{ label: 'Gemini 4 Carbon', modelId: 'gemini-4-carbon' }] }
+      }
+    }),
+    dispatch() {}
+  };
+  const fiberRoot = {
+    tag: 10,
+    memoizedProps: { value: { store: reduxStore } },
+    return: {
+      tag: 10,
+      memoizedProps: { value: { cascadeContext: { state: { selectedModel: { label: 'Gemini 4 Carbon', contextWindowOptions: [200000] } } } } },
+      return: null
+    }
+  };
+  const element = {};
+  Object.defineProperty(element, '__reactFiber$singlewalk', {
+    enumerable: true,
+    get() {
+      fiberReads += 1;
+      return fiberRoot;
+    }
+  });
+  const context = vm.createContext({
+    document: {
+      querySelector: () => {
+        queryCalls += 1;
+        return element;
+      }
+    }
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  queryCalls = 0;
+  fiberReads = 0;
+  const caps = JSON.parse(JSON.stringify(context.__agyNativeAdapter.capabilities()));
+  assert.equal(caps.email, 'dev@example.com');
+  assert.equal(caps.model, 'Gemini 4 Carbon');
+  assert.equal(queryCalls, 1);
+  assert.equal(fiberReads, 1);
+});
+
+test('conversation annotation actions call updateConversationAnnotations with positional cascadeIds array and runtime bindings', async () => {
+  const calls = [];
+  const summaries = {
+    'conv-rename-1': { summary: 'Old Title', lastModifiedTime: { seconds: 1700000100n } }
+  };
+  const reduxStore = { getState: () => ({ trajectorySummaries: { summaries } }), dispatch() {} };
+  const service = {
+    forkConversation() {},
+    async updateConversationAnnotations(ids, annotations, mergeAnnotations) {
+      assert.ok(Array.isArray(ids), 'cascadeIds must be an array of strings');
+      calls.push({ ids: [...ids], annotations, mergeAnnotations });
+    }
+  };
+  const element = {
+    '__reactFiber$fixture': {
+      tag: 10, type: {}, memoizedProps: { value: { store: reduxStore } },
+      return: { tag: 10, type: {}, memoizedProps: { value: service }, return: null }
+    }
+  };
+  const context = vm.createContext({
+    document: { querySelector: () => element },
+    __agyNativeBindings: {
+      YF: { ConversationAnnotationsSchema: 'ann-schema' },
+      Wb: (schema, value) => ({ $schema: schema, ...value })
+    }
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+
+  const renameRes = await adapter.renameConversation('conv-rename-1', '  New Title  ');
+  assert.deepEqual(JSON.parse(JSON.stringify(renameRes)), { ok: true, title: 'New Title' });
+  assert.deepEqual(calls[0], {
+    ids: ['conv-rename-1'],
+    annotations: { $schema: 'ann-schema', title: 'New Title' },
+    mergeAnnotations: true
+  });
+
+  const unreadRes = await adapter.setConversationUnread('conv-rename-1', true);
+  assert.deepEqual(JSON.parse(JSON.stringify(unreadRes)), { ok: true, unread: true });
+  assert.deepEqual(calls[1], {
+    ids: ['conv-rename-1'],
+    annotations: { $schema: 'ann-schema', markedAsUnread: true },
+    mergeAnnotations: true
+  });
+
+  const readRes = await adapter.setConversationUnread('conv-rename-1', false);
+  assert.deepEqual(JSON.parse(JSON.stringify(readRes)), { ok: true, unread: false });
+  assert.deepEqual(calls[2].ids, ['conv-rename-1']);
+  assert.equal(calls[2].annotations.$schema, 'ann-schema');
+  assert.equal(calls[2].annotations.markedAsUnread, false);
+  assert.equal(typeof calls[2].annotations.lastUserViewTime?.seconds, 'bigint');
+  assert.equal(calls[2].mergeAnnotations, true);
+
+  const pinRes = await adapter.setConversationPinned('conv-rename-1', true);
+  assert.deepEqual(JSON.parse(JSON.stringify(pinRes)), { ok: true });
+  assert.deepEqual(calls[3], {
+    ids: ['conv-rename-1'],
+    annotations: { $schema: 'ann-schema', pinned: true },
+    mergeAnnotations: true
+  });
+
+  const archiveRes = await adapter.setConversationArchived('conv-rename-1', true);
+  assert.deepEqual(JSON.parse(JSON.stringify(archiveRes)), { ok: true });
+  assert.deepEqual(calls[4], {
+    ids: ['conv-rename-1'],
+    annotations: { $schema: 'ann-schema', archived: true },
+    mergeAnnotations: true
+  });
+
+  adapter.dispose();
+});
+
+test('updateConversationAnnotationsRpc resolves closure-scoped YF and Wb bindings from native-host wrapper', async () => {
+  const calls = [];
+  const service = {
+    forkConversation() {},
+    async updateConversationAnnotations(ids, annotations, mergeAnnotations) {
+      calls.push([ids, annotations, mergeAnnotations]);
+    }
+  };
+  const element = { '__reactFiber$fixture': { tag: 10, type: {}, memoizedProps: { value: service }, return: null } };
+  const source = readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8');
+  const context = vm.createContext({ document: { querySelector: () => element } });
+  const wrapped = `(function({ YF, Wb }) {\n${source}\n})({ YF: { ConversationAnnotationsSchema: 'closure-schema' }, Wb: (s, v) => ({ $schema: s, ...v }) });`;
+  vm.runInContext(wrapped, context);
+
+  const res = await context.__agyNativeAdapter.renameConversation('conv-closure-1', 'Renamed via closure');
+  assert.deepEqual(JSON.parse(JSON.stringify(res)), { ok: true, title: 'Renamed via closure' });
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [[
+    ['conv-closure-1'],
+    { $schema: 'closure-schema', title: 'Renamed via closure' },
+    true
+  ]]);
+  context.__agyNativeAdapter.dispose();
+});
+
+test('deleteConversation calls deleteCascadeTrajectory with positional string conversationId and clears optimistic state', async () => {
+  const deleteCalls = [];
+  const summaries = {
+    'conv-del-1': { summary: 'Original Title', lastModifiedTime: { seconds: 1700000100n } }
+  };
+  let notifyCount = 0;
+  const reduxStore = {
+    getState: () => ({ trajectorySummaries: { summaries } }),
+    subscribe: () => () => {},
+    dispatch() {}
+  };
+  const service = {
+    forkConversation() {},
+    async updateConversationAnnotations() {},
+    async deleteCascadeTrajectory(...args) {
+      deleteCalls.push(args);
+    }
+  };
+  const element = {
+    '__reactFiber$fixture': {
+      tag: 10, type: {}, memoizedProps: { value: { store: reduxStore } },
+      return: { tag: 10, type: {}, memoizedProps: { value: service }, return: null }
+    }
+  };
+  const context = vm.createContext({ document: { querySelector: () => element } });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+  const unsub = adapter.subscribeStore(() => { notifyCount++; });
+
+  await adapter.renameConversation('conv-del-1', 'Optimistic Title');
+  await adapter.setConversationUnread('conv-del-1', true);
+  assert.equal(adapter.conversationSummary('conv-del-1')?.title, 'Optimistic Title');
+
+  const badRes = await adapter.deleteConversation('');
+  assert.equal(badRes.ok, false);
+  assert.equal(deleteCalls.length, 0);
+
+  const beforeNotify = notifyCount;
+  const delRes = await adapter.deleteConversation('conv-del-1');
+  assert.deepEqual(JSON.parse(JSON.stringify(delRes)), { ok: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(deleteCalls)), [['conv-del-1']]);
+  assert.equal(typeof deleteCalls[0][0], 'string');
+  assert.ok(notifyCount > beforeNotify);
+  assert.equal(adapter.conversationSummary('conv-del-1')?.title, 'Original Title');
+
+  unsub?.();
+  adapter.dispose();
+});
+
+test('Issue #470: defaultBranchTitle and editText follow Powertools language when localizeHostUi keeps host in English', async () => {
+  const source = readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8');
+  const feedback = [];
+  const makeNode = () => ({
+    dataset: {}, isConnected: true, children: [], listeners: new Map(), parentNode: null,
+    append(...nodes) { for (const node of nodes) this.insertBefore(node, null); },
+    insertBefore(node, ref) {
+      node.remove();
+      const index = this.children.indexOf(ref);
+      this.children.splice(index < 0 ? this.children.length : index, 0, node);
+      node.parentNode = this;
+    },
+    prepend(node) { this.insertBefore(node, this.children[0]); },
+    addEventListener(type, handler) { this.listeners.set(type, handler); },
+    remove() {
+      if (this.parentNode) this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
+      this.parentNode = null;
+    }
+  });
+  const dock = makeNode();
+  const input = makeNode();
+  const element = makeNode();
+  dock.append(input);
+  const service = { forkConversation() {}, async sendUserCascadeMessage() {} };
+  const stepHandler = { resolveArtifactUrl: uri => uri, async revertToIndex() {} };
+  const editor = { getEditorState: () => ({ toJSON: () => [] }), setEditorState() {} };
+  const box = { lexicalRef: { current: editor }, getMediaAttachments: () => [], setMediaAttachments() {} };
+  const values = [
+    { stepHandler, async sendMessage() {} },
+    { cascadeId: 'conv-470', inputBoxRef: { current: box }, getLexicalEditor: () => editor },
+    { cascadeContext: { state: { agentStateProvider: { getState: () => ({ conversationId: 'conv-470', status: 2, waitingSteps: [] }) } } } },
+    service
+  ];
+  input.__reactFiber$fixture = values.reduceRight((rest, value) => ({ tag: 10, memoizedProps: { value }, return: rest }), null);
+  input.closest = () => null;
+  input.querySelector = () => ({ textContent: '' });
+  element.__reactFiber$fixture = {
+    memoizedProps: { cascadeId: 'conv-470', metadata: { index: 4 }, step: { items: [{ chunk: { case: 'text', value: 'hi' } }], media: [] } },
+    return: input.__reactFiber$fixture
+  };
+  element.closest = () => ({ querySelector: () => input });
+  const liveSettings = { language: 'zh-CN', localizeHostUi: false };
+  const ctx = vm.createContext({
+    document: { querySelector: () => element, querySelectorAll: () => [input], createElement: makeNode },
+    location: { pathname: '/c/conv-470' },
+    HU: metadata => metadata.index,
+    LN: items => JSON.stringify(items),
+    IJ: (_, json) => ({ toJSON: () => JSON.parse(json) }),
+    I: { CascadeConfigSchema: {} },
+    tc: (_, v) => structuredClone(v),
+    Wb: (_, v) => v,
+    __agyLocalization: { language: 'en' },
+    __agyInitialSettings: { language: 'zh-CN', localizeHostUi: false },
+    __agyPowertools: { get settings() { return { ...liveSettings }; } },
+    __agyToZhTw: value => value
+      .replaceAll('分支会话', '分支會話')
+      .replaceAll('请等待当前轮次结束后再编辑消息。', '請等待當前輪次結束後再編輯訊息。'),
+    __agyI18n: {
+      uiText: (zh, en, lang) => {
+        if (lang === 'fr' && en === 'Fork conversation') return 'Créer une branche';
+        if (lang === 'fr' && en === 'Wait for the current turn to finish before editing this message.') return 'Attendez la fin du tour en cours avant de modifier ce message.';
+        if (lang === 'zh-CN') return zh;
+        if (lang === 'zh-TW') {
+          if (zh === '分支会话') return '分支會話';
+          if (zh === '请等待当前轮次结束后再编辑消息。') return '請等待當前輪次結束後再編輯訊息。';
+        }
+        return en;
+      }
+    }
+  });
+  vm.runInContext(source, ctx);
+
+  // Even though __agyLocalization.language is 'en' (localizeHostUi: false), Powertools UI strings use zh-CN
+  assert.equal(ctx.__agyNativeAdapter.nextBranchTitle('', []), '分支会话 (1)');
+  await assert.rejects(
+    ctx.__agyNativeAdapter.beginEdit(element, { onFeedback: msg => feedback.push(msg) }),
+    /请等待当前轮次结束后再编辑消息。/
+  );
+
+  // Live language switches update both branch titles and edit warnings while __agyLocalization stays 'en'
+  liveSettings.language = 'zh-TW';
+  assert.equal(ctx.__agyNativeAdapter.nextBranchTitle('', []), '分支會話 (1)');
+  await assert.rejects(
+    ctx.__agyNativeAdapter.beginEdit(element, { onFeedback: msg => feedback.push(msg) }),
+    /請等待當前輪次結束後再編輯訊息。/
+  );
+
+  liveSettings.language = 'fr';
+  assert.equal(ctx.__agyNativeAdapter.nextBranchTitle('', []), 'Créer une branche (1)');
+  await assert.rejects(
+    ctx.__agyNativeAdapter.beginEdit(element, { onFeedback: msg => feedback.push(msg) }),
+    /Attendez la fin du tour en cours avant de modifier ce message\./
+  );
+});
+
+test('executionState surfaces active parallel tool and waiting tool even when a later sibling step already completed', () => {
+  const reduxStore = { getState: () => ({ trajectorySummaries: { summaries: {} } }), dispatch() {} };
+  let snapshot = {
+    conversationId: 'conv-parallel',
+    status: 2,
+    turns: [{ startStepIndex: 10 }],
+    trajectorySlice: {
+      stepsSlice: { startIndex: 10 },
+      stepsInSlice: [
+        { step: { case: 'userInput', value: {} }, status: 3 },
+        { step: { case: 'plannerResponse', value: { toolCalls: [{ name: 'update_focus' }, { name: 'run_command' }, { name: 'read_file' }] } }, status: 3 },
+        { step: { case: 'generic', value: {} }, status: 2, metadata: { toolCall: { name: 'update_focus' } } },
+        { step: { case: 'generic', value: {} }, status: 2, metadata: { toolCall: { name: 'run_command', id: 'command-call' } } },
+        { step: { case: 'generic', value: {} }, status: 3, metadata: { toolCall: { name: 'read_file' } } }
+      ]
+    }
+  };
+  const element = {
+    '__reactFiber$fixture': {
+      tag: 10, type: {}, memoizedProps: { value: { store: reduxStore } },
+      return: { tag: 10, type: {}, memoizedProps: { value: { cascadeContext: { state: { agentStateProvider: { getState: () => snapshot } } } } }, return: null }
+    }
+  };
+  const context = vm.createContext({ document: { querySelector: () => element, querySelectorAll: () => [element] } });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+
+  const runningExec = JSON.parse(JSON.stringify(context.__agyNativeAdapter.executionState('conv-parallel')));
+  assert.equal(runningExec.live.lastStatus, 3);
+  assert.equal(runningExec.live.activeToolName, 'run_command');
+  assert.equal(runningExec.live.activeToolCallId, 'command-call');
+  assert.equal(runningExec.live.toolName, 'run_command');
+
+  snapshot = {
+    ...snapshot,
+    trajectorySlice: {
+      stepsSlice: { startIndex: 10 },
+      stepsInSlice: [
+        { step: { case: 'userInput', value: {} }, status: 3 },
+        { step: { case: 'plannerResponse', value: { toolCalls: [{ name: 'run_command' }, { name: 'read_file' }] } }, status: 3 },
+        { step: { case: 'generic', value: {} }, status: 9, metadata: { toolCall: { name: 'run_command' } } },
+        { step: { case: 'generic', value: {} }, status: 3, metadata: { toolCall: { name: 'read_file' } } }
+      ]
+    }
+  };
+  const waitingExec = JSON.parse(JSON.stringify(context.__agyNativeAdapter.executionState('conv-parallel')));
+  assert.equal(waitingExec.live.waiting, true);
+  assert.equal(waitingExec.live.toolName, 'run_command');
+  assert.equal(waitingExec.live.activeToolName, undefined);
 });

@@ -217,11 +217,10 @@ test('createRemoteTelemetryBridge runs in-memory worker over child stdio, tolera
   });
 
   try {
-    const [remoteState, remoteSubagents, remoteDash, remoteSearch] = await Promise.all([
+    const [remoteState, remoteSubagents, remoteDash] = await Promise.all([
       bridge.state('homelab', { conversationId: 'conv-main' }),
       bridge.subagents('homelab', { conversationIds: ['sub-1', 'missing-sub'] }),
-      bridge.dashboard('homelab', { force: true }),
-      bridge.search('homelab', { query: 'homelab', excludeIds: ['sub-1'] })
+      bridge.dashboard('homelab', { force: true })
     ]);
 
     assert.equal(spawnCalls.length, 1);
@@ -235,6 +234,7 @@ test('createRemoteTelemetryBridge runs in-memory worker over child stdio, tolera
     assert.deepEqual(args.slice(-3), ['homelab', 'sh', '-s']);
 
     const expected = parseSessionData('conv-main', { includeSessions: false, strict: true, appDataDir });
+    assert.equal(remoteState.sqlite, true);
     assert.deepEqual(remoteState.contextWindow, expected.contextWindow);
     assert.deepEqual(remoteState.telemetry, expected.telemetry);
     assert.deepEqual(remoteState.turns, expected.turns);
@@ -250,8 +250,6 @@ test('createRemoteTelemetryBridge runs in-memory worker over child stdio, tolera
     }
     assert.equal(remoteSubagents.sessions['missing-sub'].conversationId, '');
     assert.equal(remoteDash.totalRequests, 2);
-    assert.equal(remoteSearch.results.length, 1);
-    assert.equal(remoteSearch.results[0].conversationId, 'conv-main');
 
     const stateParams = { conversationId: 'conv-main', knownRev: remoteState.rev };
     assert.deepEqual(await bridge.state('homelab', stateParams), { unchanged: true, rev: remoteState.rev });
@@ -307,14 +305,15 @@ test('createRemoteTelemetryBridge runs in-memory worker over child stdio, tolera
     }
   });
   try {
-    const [mergedDash, appOnlySearch] = await Promise.all([
-      cliBridge.dashboard('homelab', { force: true }),
-      cliBridge.search('homelab', { query: 'prompt' })
-    ]);
+    const mergedDash = await cliBridge.dashboard('homelab', { force: true });
     assert.equal(mergedDash.totalRequests, 2);
-    assert.deepEqual(new Set(mergedDash.requests.map(r => r.conversationId)), new Set(['remote-app-conv', 'remote-cli-conv']));
-    assert.equal(appOnlySearch.results.length, 1);
-    assert.equal(appOnlySearch.results[0].conversationId, 'remote-app-conv');
+    assert.deepEqual(Object.fromEntries(mergedDash.requests.map(r => [r.conversationId, r.source])), {
+      'remote-app-conv': 'app',
+      'remote-cli-conv': 'cli'
+    });
+    const desktopOnly = await cliBridge.dashboard('homelab', { includeCli: false });
+    assert.deepEqual(desktopOnly.requests.map(r => [r.conversationId, r.source]), [['remote-app-conv', 'app']]);
+    assert.equal((await cliBridge.dashboard('homelab')).totalRequests, 2);
   } finally {
     await cliBridge.close();
   }
@@ -347,6 +346,36 @@ test('createRemoteTelemetryBridge runs in-memory worker over child stdio, tolera
   }
 });
 
+test('remote worker reports missing SQLite and still reads transcript statistics', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ssh-no-sqlite-'));
+  try {
+    const conversationId = 'conv-transcript';
+    seedConversationFixture(dir, conversationId, 'Inspect fallback statistics');
+    const workerPath = join(dir, 'worker.cjs');
+    writeFileSync(workerPath, buildRemoteWorkerCode());
+    const output = execFileSync(process.execPath, [
+      '--no-experimental-sqlite', '-e',
+      'new Function("require", require("node:fs").readFileSync(process.argv[1], "utf8"))(require)',
+      workerPath
+    ], {
+      env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: dir },
+      input: JSON.stringify({ id: 1, method: 'state', params: { conversationId } }) + '\n',
+      encoding: 'utf8'
+    });
+    const prefix = '__AGY_PT__:';
+    const [ready, reply] = output.trim().split('\n').map(line => JSON.parse(line.slice(prefix.length)));
+    assert.equal(ready.type, 'ready');
+    assert.equal(ready.sqlite, false);
+    assert.equal(reply.type, 'res');
+    assert.equal(reply.error, undefined);
+    assert.equal(reply.result.sqlite, false);
+    assert.equal(reply.result.conversationId, conversationId);
+    assert.equal(reply.result.telemetry.outputTokens, 120);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('startNativeIntegration routes SSH windows to remoteTelemetry, isolates discovery cache, and reports per-window health', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-native-ssh-'));
   const portFile = join(dir, 'port');
@@ -368,6 +397,8 @@ test('startNativeIntegration routes SSH windows to remoteTelemetry, isolates dis
   try {
     stop = startNativeIntegration({
       portFile,
+      dataDir: join(dir, 'plugin-data'),
+      home: dir,
       onStatus: () => {},
       parseSessionData: (id, opts) => {
         localCalls.push({ id, opts });
@@ -387,6 +418,7 @@ test('startNativeIntegration routes SSH windows to remoteTelemetry, isolates dis
           remoteCalls.push({ method: 'state', host, params });
           return {
             conversationId: params.conversationId,
+            sqlite: false,
             modelName: 'remote-model',
             contextWindow: { usedTokens: 2000, maxTokens: 100000, models: [] },
             telemetry: { stepCount: 3, requestCount: 2, totalTokens: 2000, inputTokens: 500, cacheReadTokens: 1500, outputTokens: 200 },
@@ -509,14 +541,20 @@ test('startNativeIntegration routes SSH windows to remoteTelemetry, isolates dis
     assert.equal(localCalls.length, 1);
     assert.equal(localCalls[0].id, 'c-local');
     assert.equal(localClient.replies.find(r => r.id === 1).payload.modelName, 'local-model');
+    assert.equal(Object.hasOwn(localClient.replies.find(r => r.id === 1).payload, 'sqlite'), false);
 
     assert.equal(sshClient.replies.find(r => r.id === 2).payload.modelName, 'remote-model');
+    assert.equal(sshClient.replies.find(r => r.id === 2).payload.sqlite, false);
     assert.equal(sshClient.replies.find(r => r.id === 3).payload.items['sub-r1'].shortModel, 'Hydrogen');
     assert.equal(sshClient.replies.find(r => r.id === 4).payload.totalRequests, 1);
     assert.equal(sshClient.replies.find(r => r.id === 5).payload.path, '/data/projects/foo bar.gd');
     assert.match(sshClient.replies.find(r => r.id === 6).payload.error, /SSH/);
 
     assert.deepEqual(remoteCalls.map(c => c.method), ['state', 'subagents', 'dashboard']);
+    assert.deepEqual(remoteCalls[2].params, { force: true, includeCli: true });
+    await sendRpc(sshClient, 7, { method: 'settings.set', settings: { includeCliUsage: false } });
+    await sendRpc(sshClient, 8, { method: 'dashboard' });
+    assert.deepEqual(remoteCalls[3].params, { force: false, includeCli: false });
 
     const health = await stop.health();
     assert.equal(health.healthy, true);
@@ -742,6 +780,9 @@ test('buildShellBootstrap emits a single-line hardened POSIX script without dupl
   assert.match(bootstrap, /exec "\$NODE" --no-warnings -e '[^']+'/);
   assert.equal(bootstrap.split('.gemini/antigravity/bin/agy-node').length - 1, 1, 'agy-node must only be probed in loop 1');
   assert.equal(bootstrap.split('.antigravity-hub-server/bin/agy-node').length - 1, 1, 'hub-server agy-node must only be probed in loop 1');
+  assert.ok(bootstrap.includes('"$HOME"/.antigravity-server/bin/*/node'));
+  assert.ok(bootstrap.includes('"$HOME"/.antigravity-hub-server/bin/*/node'));
+  assert.ok(bootstrap.includes('"$HOME"/.antigravity-hub-server/bin/node'));
   assert.match(bootstrap, /\[ -f "\$p" \] && \[ -x "\$p" \]/);
   assert.match(bootstrap, /if \[ -z "\$FALLBACK" \]; then FALLBACK="\$p"; fi/);
   assert.doesNotMatch(bootstrap, /\[ -z "\$FALLBACK" \] && FALLBACK="\$p"/);
@@ -749,7 +790,7 @@ test('buildShellBootstrap emits a single-line hardened POSIX script without dupl
 
 test('buildShellBootstrap prefers highest node:sqlite-capable Node over older PATH node, handles /v2.dev/ HOME, guards dirs, and falls back cleanly', { skip: !POSIX_SHELL }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-ssh-boot-'));
-  const home = join(dir, 'home');
+  const home = join(dir, "user's home");
   const sysBin = join(dir, 'usr-bin');
   const probeLog = join(dir, 'probes.log');
   mkdirSync(sysBin, { recursive: true });
@@ -827,13 +868,30 @@ test('buildShellBootstrap prefers highest node:sqlite-capable Node over older PA
     assert.equal(devHomeRes.code, 0, devHomeRes.err);
     assert.match(devHomeRes.out, /SELECTED:dev-fnm-v22\.23\.3/);
 
-    // 4. PATH node already supports node:sqlite -> fast-paths immediately without scanning candidates
+    // Server releases can use commit directory names or put node next to language_server in bin.
+    makeMockNode(join(home, '.antigravity-server/bin/abc/node'), { label: 'server-v24', sqlite: true, rank: 24001000 });
+    makeMockNode(join(home, '.antigravity-hub-server/bin/def/node'), { label: 'hub-v25', sqlite: true, rank: 25001000 });
+    makeMockNode(join(home, '.antigravity-hub-server/bin/node'), { label: 'hub-v23', sqlite: true, rank: 23001000 });
+    const bundledRes = await runBootstrap();
+    assert.equal(bundledRes.code, 0, bundledRes.err);
+    assert.match(bundledRes.out, /SELECTED:hub-v25/);
+    rmSync(join(home, '.antigravity-hub-server/bin/def/node'));
+    const serverRes = await runBootstrap();
+    assert.equal(serverRes.code, 0, serverRes.err);
+    assert.match(serverRes.out, /SELECTED:server-v24/);
+    rmSync(join(home, '.antigravity-server/bin/abc/node'));
+    const flatRes = await runBootstrap();
+    assert.equal(flatRes.code, 0, flatRes.err);
+    assert.match(flatRes.out, /SELECTED:hub-v23/);
+
+    // A compatible PATH node skips the ranked candidates.
+    makeMockNode(join(home, '.antigravity-server/bin/abc/node'), { label: 'server-v24', sqlite: true, rank: 24001000 });
     rmSync(join(home, '.gemini'), { recursive: true, force: true });
     rmSync(join(home, '.antigravity-hub-server'), { recursive: true, force: true });
-    makeMockNode(join(sysBin, 'node'), { label: 'path-v24', sqlite: true, rank: 24001000 });
+    makeMockNode(join(sysBin, 'node'), { label: 'path-v22', sqlite: true, rank: 22014000 });
     const fastRes = await runBootstrap();
     assert.equal(fastRes.code, 0, fastRes.err);
-    assert.match(fastRes.out, /SELECTED:path-v24/);
+    assert.match(fastRes.out, /SELECTED:path-v22/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -871,6 +929,7 @@ test('Issue #398: remote worker stabilizes streaming state knownRev, caches unch
   const appDataDir = join(dir, 'remote-appdata');
   mkdirSync(userDataDir, { recursive: true });
   seedConversationFixture(appDataDir, 'conv-stream', 'Long streaming conversation');
+  // Seed an old (30d ago) conversation and a recent (2h ago) conversation into SQLite for quotaRequests windowing
   const seedTimedConv = (id, epochSec) => {
     const logsDir = join(appDataDir, 'brain', id, '.system_generated', 'logs');
     mkdirSync(logsDir, { recursive: true });
@@ -955,6 +1014,7 @@ test('Issue #398: remote worker stabilizes streaming state knownRev, caches unch
     assert.equal(r1.progress.status, 'running');
     assert.equal(r1.progress.phase, 'streaming');
 
+    // Advancing ONLY live.lastActivityAtMs across polls MUST hit unchanged:true with the exact same rev
     const r2 = await bridge.state('homelab', {
       conversationId: 'conv-stream',
       execution: { ...baseExec, live: { ...baseExec.live, lastActivityAtMs: t0 + 2000 } },
@@ -969,6 +1029,7 @@ test('Issue #398: remote worker stabilizes streaming state knownRev, caches unch
     });
     assert.deepEqual(r3, { unchanged: true, rev: r1.rev });
 
+    // Toggling hasLastActivity (finite -> undefined) MUST invalidate rev
     const { lastActivityAtMs: _drop, ...liveNoAct } = baseExec.live;
     const rNoAct = await bridge.state('homelab', {
       conversationId: 'conv-stream',
@@ -978,6 +1039,7 @@ test('Issue #398: remote worker stabilizes streaming state knownRev, caches unch
     assert.equal(rNoAct.unchanged, undefined);
     assert.notEqual(rNoAct.rev, r1.rev);
 
+    // Changing execution phase (streaming -> thinking) MUST invalidate rev
     const rThink = await bridge.state('homelab', {
       conversationId: 'conv-stream',
       execution: { ...baseExec, live: { ...baseExec.live, hasResponse: false, hasThinking: true } },
@@ -986,6 +1048,7 @@ test('Issue #398: remote worker stabilizes streaming state knownRev, caches unch
     assert.equal(rThink.unchanged, undefined);
     assert.equal(rThink.progress.phase, 'thinking');
 
+    // Modifying task.md on disk MUST invalidate the file-stamp stateCache
     writeFileSync(join(appDataDir, 'brain', 'conv-stream', 'task.md'), '- [x] Step 1\n- [ ] Step 2\n');
     const rDisk = await bridge.state('homelab', {
       conversationId: 'conv-stream',
@@ -996,6 +1059,7 @@ test('Issue #398: remote worker stabilizes streaming state knownRev, caches unch
     assert.equal(rDisk.progress.total, 2);
     assert.equal(rDisk.progress.completed, 1);
 
+    // quotaRequests filters old rows (> sinceMs), omits errors/days, and strips non-quota fields
     const sinceMs = Date.now() - 6 * 3600_000;
     const q1 = await bridge.quotaRequests('homelab', { force: true, sinceMs });
     assert.equal(q1.errors, undefined);
@@ -1010,6 +1074,7 @@ test('Issue #398: remote worker stabilizes streaming state knownRev, caches unch
     assert.equal(recentRow.inputTokens, 1000);
     assert.equal(recentRow.outputTokens, 250);
 
+    // Second quotaRequests call hits unchanged:true snapshot cache on bridge
     const q2 = await bridge.quotaRequests('homelab', { sinceMs });
     assert.deepEqual(q2.requests, q1.requests);
   } finally {
@@ -1047,6 +1112,7 @@ test('Issue #398: host anchors SSH silentSinceMs in local clock, keeps local/SSH
           phase: 'streaming',
           elapsedMs: 12000,
           phaseElapsedMs: 8000,
+          // Simulate remote clock +180s ahead (would falsely fire #297 stall without local clock anchoring!)
           silentMs: 180000,
           silentSinceMs: Date.now() - 180000
         }
@@ -1076,7 +1142,6 @@ test('Issue #398: host anchors SSH silentSinceMs in local clock, keeps local/SSH
       dataDir: join(dir, 'plugin-data'),
       home: dir,
       wsl: false,
-      parseSessionData,
       remoteTelemetry,
       onStatus: () => {},
       discover: async () => ['sampleNativeName'],
@@ -1168,9 +1233,10 @@ test('Issue #398: host anchors SSH silentSinceMs in local clock, keeps local/SSH
     const act1 = Date.now() - 1000;
     const sshExec1 = { status: 2, live: { hasResponse: true, hasThinking: false, waiting: false, lastActivityAtMs: act1 } };
     const sr1 = await rpc(sshClient, 1, { method: 'state', conversationId: 'ssh-conv', execution: sshExec1 });
-    assert.equal(sr1.progress.silentSinceMs, act1);
-    assert.ok(sr1.progress.silentMs < 5000);
+    assert.equal(sr1.progress.silentSinceMs, act1, 'must anchor silentSinceMs in local clock domain despite +180s remote skew');
+    assert.ok(sr1.progress.silentMs < 5000, 'silentMs must reflect local clock (<5s), not +180s skew');
 
+    // Second SSH poll with advancing lastActivityAtMs returns tiny unchanged:true without bumping stateRev
     const act2 = Date.now();
     const sr2 = await rpc(sshClient, 2, {
       method: 'state', conversationId: 'ssh-conv',
@@ -1179,6 +1245,7 @@ test('Issue #398: host anchors SSH silentSinceMs in local clock, keeps local/SSH
     });
     assert.deepEqual(sr2, { unchanged: true, conversationId: 'ssh-conv', stateRev: sr1.stateRev });
 
+    // A fresh window without knownRev sees the updated local silentSinceMs
     const srFresh = await rpc(sshClient, 3, {
       method: 'state', conversationId: 'ssh-conv',
       execution: { ...sshExec1, live: { ...sshExec1.live, lastActivityAtMs: act2 } }
@@ -1187,7 +1254,7 @@ test('Issue #398: host anchors SSH silentSinceMs in local clock, keeps local/SSH
 
     // Future bogus lastActivityAtMs must NOT overwrite silentSinceMs and mask #297 stall warnings
     const srBogus = await rpc(sshClient, 10, {
-      method: 'state', conversationId: 'ssh-conv',
+      method: 'state', conversationId: 'conv-ssh',
       execution: { ...sshExec1, live: { ...sshExec1.live, lastActivityAtMs: Date.now() + 60_000 } }
     });
     assert.notEqual(srBogus.progress.silentSinceMs, Date.now() + 60_000);
@@ -1213,7 +1280,7 @@ test('Issue #398: host anchors SSH silentSinceMs in local clock, keeps local/SSH
         buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.7, resetTimeMs: now + 3 * 3600_000 }]
       }]
     });
-    assert.equal(sshDashboardCalls, 0);
+    assert.equal(sshDashboardCalls, 0, 'quota.observe must not pull full dashboard when quotaRequests is available');
     assert.equal(sshQuotaCalls.length, 1);
     const fiveHExpected = now - 5 * 3600_000;
     assert.ok(sshQuotaCalls[0].sinceMs <= fiveHExpected && sshQuotaCalls[0].sinceMs >= now - 36 * 3600_000, `unexpected 5h sinceMs: ${now - sshQuotaCalls[0].sinceMs}ms ago`);
@@ -1233,6 +1300,128 @@ test('Issue #398: host anchors SSH silentSinceMs in local clock, keeps local/SSH
     globalThis.fetch = originalFetch;
     if (originalAppData === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
     else process.env.ANTIGRAVITY_APP_DATA_DIR = originalAppData;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SSH remote worker supports includeToolDetails:false on state and serves turn.toolDetails on demand', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ssh-turn-tools-'));
+  const appDataDir = join(dir, 'appdata');
+  const logs = join(appDataDir, 'brain', 'conv-ssh-tools', '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  writeFileSync(join(logs, 'transcript.jsonl'), [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-06T10:00:00Z', content: 'Run check' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-06T10:00:01Z', content: '', tool_calls: [{ name: 'run_command', args: { CommandLine: 'ls -la', toolSummary: 'List files' } }] }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', content: 'Created At: 2026-12-06T10:00:01Z\nCompleted At: 2026-12-06T10:00:02Z\ntotal 42' }),
+    JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-12-06T10:00:03Z', content: 'Listed' })
+  ].join('\n') + '\n');
+
+  const harnessScript = `
+    process.stdin.setEncoding("utf8");
+    let buf = "";
+    const onBoot = chunk => {
+      buf += chunk;
+      const idx = buf.indexOf("\\n");
+      if (idx < 0) return;
+      process.stdin.removeListener("data", onBoot);
+      process.stdin.pause();
+      const line = buf.slice(0, idx);
+      const m = line.match(/exec "\\$NODE" --no-warnings -e '([^']+)'/);
+      if (!m) { console.error("bad bootstrap:", line); process.exit(2); }
+      new Function("require", m[1])(require);
+    };
+    process.stdin.on("data", onBoot);
+    process.stdin.resume();
+  `;
+  const bridge = createRemoteTelemetryBridge({
+    userDataDir: dir,
+    connectTimeoutMs: 5000,
+    requestTimeoutMs: 5000,
+    backoffMs: 60000,
+    spawnProcess: (_command, _args, opts) => spawn(process.execPath, ['--no-warnings', '-e', harnessScript], {
+      env: { ...opts.env, ANTIGRAVITY_APP_DATA_DIR: appDataDir },
+      stdio: ['pipe', 'pipe', 'pipe']
+    })
+  });
+  try {
+    const slimState = await bridge.state('toolbox', { conversationId: 'conv-ssh-tools', includeToolDetails: false });
+    assert.equal(slimState.turns[0].toolCallCount, 1);
+    assert.deepEqual(slimState.turns[0].toolCalls, []);
+    assert.deepEqual(slimState.turns[0].toolGroups, []);
+
+    const fullState = await bridge.state('toolbox', { conversationId: 'conv-ssh-tools', includeToolDetails: true });
+    assert.equal(fullState.turns[0].toolCalls.length, 1);
+    assert.equal(fullState.turns[0].toolGroups.length, 1);
+
+    const details = await bridge.turnToolDetails('toolbox', { conversationId: 'conv-ssh-tools', stepIndexStart: 0 });
+    assert.equal(details.ok, true);
+    assert.equal(details.toolCount, 1);
+    assert.deepEqual(details.toolGroups, fullState.turns[0].toolGroups);
+
+    await assert.rejects(() => bridge.turnToolDetails('toolbox', { conversationId: 'conv-ssh-tools', stepIndexStart: null }), /无效的轮次起始索引/);
+    await assert.rejects(() => bridge.turnToolDetails('toolbox', { conversationId: 'conv-ssh-tools', stepIndexStart: '' }), /无效的轮次起始索引/);
+    await assert.rejects(() => bridge.turnToolDetails('toolbox', { conversationId: '../bad', stepIndexStart: 0 }), /无效的会话 ID/);
+  } finally {
+    await bridge.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Issue #463: SSH non-interactive auth failures surface actionable ssh-agent guidance and back off longer than transient disconnects', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ssh-463-'));
+  let authSpawns = 0;
+  let transientSpawns = 0;
+
+  const authBridge = createRemoteTelemetryBridge({
+    userDataDir: dir,
+    backoffMs: 25,
+    authBackoffMs: 60000,
+    spawnProcess: () => {
+      authSpawns++;
+      return spawn(process.execPath, ['-e', 'process.stderr.write("root@example.com: Permission denied (publickey).\\n"); process.exit(255);'], {
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+    }
+  });
+  const transientBridge = createRemoteTelemetryBridge({
+    userDataDir: dir,
+    backoffMs: 25,
+    authBackoffMs: 60000,
+    spawnProcess: () => {
+      transientSpawns++;
+      return spawn(process.execPath, ['-e', 'process.stderr.write("ssh: connect to host example.com: Connection reset\\n"); process.exit(255);'], {
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+    }
+  });
+
+  try {
+    await assert.rejects(
+      () => authBridge.state('box-auth', { conversationId: 'conv-1' }),
+      err => {
+        assert.match(err.message, /SSH 远端免密认证失败/);
+        assert.match(err.message, /Permission denied \(publickey\)\./);
+        assert.match(err.message, /ssh-agent|ssh-add/);
+        assert.doesNotMatch(err.message, /[\u00b7\u2022\u2027\u30fb]/u);
+        return true;
+      }
+    );
+    await assert.rejects(() => transientBridge.state('box-net', { conversationId: 'conv-1' }), /SSH 远端会话已断开.*Connection reset/);
+
+    await new Promise(r => setTimeout(r, 45));
+
+    // Transient failure backoff (25ms) has expired and retries; auth failure backoff (60s) still suppresses automatic retries
+    await assert.rejects(() => authBridge.state('box-auth', { conversationId: 'conv-1' }), /SSH 远端免密认证失败/);
+    assert.equal(authSpawns, 1, 'auth failure must stay in extended authBackoffMs to avoid fail2ban retry storms');
+    await assert.rejects(() => transientBridge.state('box-net', { conversationId: 'conv-1' }), /SSH 远端会话已断开/);
+    assert.equal(transientSpawns, 2, 'transient disconnect retries after short backoffMs');
+
+    // Manual forced refresh still bypasses authBackoffMs immediately
+    await assert.rejects(() => authBridge.dashboard('box-auth', { force: true }), /SSH 远端免密认证失败/);
+    assert.equal(authSpawns, 2, 'force:true must bypass extended authBackoffMs');
+  } finally {
+    await authBridge.close();
+    await transientBridge.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
