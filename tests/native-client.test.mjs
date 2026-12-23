@@ -852,6 +852,7 @@ test('Issue #326 gates edit entry, attachment hydration, resume, and every busy 
   assert.equal(remounted.text(), 'bottom draft');
   assert.ok(adapter.resumeEdit(remounted.element));
   failure = 'send';
+  remounted.editor.setEditorState({ toJSON: () => ({ root: { type: 'root', children: [{ type: 'text', text: 'edited text' }] } }) });
   adapter.pendingEdit.inlineHost.listeners.get('click')({
     target: { closest: selector => selector.includes('send-button') ? {} : null },
     preventDefault() {}, stopPropagation() {}
@@ -860,8 +861,186 @@ test('Issue #326 gates edit entry, attachment hydration, resume, and every busy 
   assert.deepEqual(calls, ['revert', 'revert', 'send']);
   assert.match(feedback.at(-1), /Could not send/);
   assert.equal(remounted.input.parentNode, remounted.dock);
-  assert.equal(remounted.text(), 'edited text');
-  assert.equal(remounted.box.getMediaAttachments()[0].uri, 'edited.png');
+  assert.equal(remounted.text(), 'bottom draft');
+  assert.equal(remounted.box.getMediaAttachments()[0].uri, 'bottom.png');
+  assert.equal(remounted.dock.children[0].dataset.testid, 'agy-restore-unsent-edit');
+});
+
+async function inlineEditFixture(testContext) {
+  const { JSDOM } = await import('jsdom');
+  const { window } = new JSDOM(`<div data-testid="conversation-view">
+    <div data-testid="user-input-step"></div>
+    <footer><div data-testid="agent-input-box"><div contenteditable="true"></div><button data-testid="send-button"></button></div></footer>
+  </div>`);
+  testContext.after(() => window.close());
+  const { document } = window;
+  const input = document.querySelector('[data-testid="agent-input-box"]');
+  const user = document.querySelector('[data-testid="user-input-step"]');
+  const text = value => ({ type: 'text', text: value });
+  const file = name => ({ scopeItem: { case: 'file', value: { absoluteUri: `file:///workspace/${name}` } } });
+  const mention = value => ({ type: 'contextScopeItemMention', data: { data: JSON.stringify(value) } });
+  const state = (...paragraphs) => ({ root: { type: 'root', children: paragraphs.map(children => ({ type: 'paragraph', children })) } });
+  const feedback = [], calls = [];
+  let content = state([text('bottom')]), media = [{ uri: 'bottom.png' }];
+  const editor = {
+    getEditorState: () => ({ toJSON: () => content }),
+    setEditorState(next) { content = next; }
+  };
+  const box = {
+    lexicalRef: { current: editor }, getMediaAttachments: () => media,
+    setMediaAttachments(next) { media = next; }
+  };
+  const chat = {
+    cascadeId: 'conv-579', inputBoxRef: { current: box },
+    stepHandler: { async revertToIndex() { calls.push('revert'); } },
+    async sendMessage(payload) { calls.push(payload); }
+  };
+  const service = { forkConversation() {}, async sendUserCascadeMessage(payload) { calls.push(payload); return false; } };
+  input.__reactFiber$test = { tag: 10, memoizedProps: { value: chat }, return: { tag: 10, memoizedProps: { value: service } } };
+  const step = { items: [{ chunk: { case: 'text', value: 'old' } }, { chunk: { case: 'item', value: file('old.txt') } }], media: [{ uri: 'old.png' }] };
+  user.__reactFiber$test = { memoizedProps: { cascadeId: chat.cascadeId, metadata: { index: 3 }, step }, return: input.__reactFiber$test };
+  const context = vm.createContext({
+    document, HU: metadata => metadata.index,
+    LN: items => JSON.stringify(state(items.map(({ chunk }) => chunk.case === 'item' ? mention(chunk.value) : text(chunk.value)))),
+    IJ: (_, json) => JSON.parse(json),
+    __agyNativeBindings: {
+      composerNodeToItem(node) {
+        if (!node.data?.data) return { chunk: { case: 'text', value: '@[scope-item]' } };
+        return { chunk: { case: 'item', value: JSON.parse(node.data.data) } };
+      }
+    }
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+  const begin = () => adapter.beginEdit(user, { onFeedback: message => feedback.push(message) });
+  const submit = async (key = 'Enter') => {
+    if (key === 'click') input.querySelector('button').click();
+    else input.firstElementChild.dispatchEvent(new window.KeyboardEvent('keydown', { bubbles: true, cancelable: true, key }));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  return { adapter, begin, submit, calls, chat, box, service, editor, state, text, file, mention, feedback, context,
+    content: () => content, recovery: () => document.querySelector('[data-testid="agy-restore-unsent-edit"]') };
+}
+
+test('Issue #579 direct edits use only current references, paragraph and soft breaks, whitespace and media', async testContext => {
+  const { begin, submit, editor, box, calls, state, text, file, mention } = await inlineEditFixture(testContext);
+  const reference = file('new.txt');
+  const quote = { scopeItem: { case: 'quote', value: { text: 'snippet' } } };
+  await begin();
+  editor.setEditorState(state([text(' A'), { type: 'linebreak' }, text('B'), mention(reference), text('  ')], [], [mention(quote), { type: 'tab' }, text('C ')]));
+  box.setMediaAttachments([{ uri: 'new.png' }]);
+  await submit();
+  assert.deepEqual(structuredClone(calls[1].items.map(item => item.chunk)), [
+    { case: 'text', value: ' A\nB' }, { case: 'item', value: reference }, { case: 'text', value: '  \n\n' },
+    { case: 'item', value: quote }, { case: 'text', value: '\tC ' }
+  ]);
+  assert.deepEqual(structuredClone(calls[1].media), [{ uri: 'new.png' }]);
+  await begin();
+  editor.setEditorState(state([mention(reference)]));
+  box.setMediaAttachments([]);
+  await submit('click');
+  assert.deepEqual(structuredClone(calls[3].items), [{ chunk: { case: 'item', value: reference } }]);
+  assert.equal(calls[3].media.length, 0);
+  await begin();
+  editor.setEditorState(state([]));
+  box.setMediaAttachments([{ uri: 'only.png' }]);
+  await submit('click');
+  assert.equal(calls[5].items.length, 0);
+  assert.equal(calls[5].media[0].uri, 'only.png');
+});
+
+test('Issue #579 incomplete conversions keep the live edit and block rollback even with attachments', async testContext => {
+  const { adapter, begin, submit, feedback, editor, box, context, calls, state, text, mention, file, content } = await inlineEditFixture(testContext);
+  const edit = await begin();
+  for (const node of [
+    { type: 'unknown', text: 'not plain text' }, { type: 'mention', mentionName: 'label only' },
+    { type: 'beautifulMention', data: { data: 'broken' } }, { type: 'contextScopeItemMention', data: { data: '{}', resolving: true } },
+    mention({ scopeItem: {} })
+  ]) {
+    const current = state([text('partial'), node]);
+    editor.setEditorState(current);
+    await submit('click');
+    assert.equal(content(), current);
+    assert.equal(edit.status.textContent, feedback.at(-1));
+    assert.match(edit.status.textContent, /not reverted/);
+  }
+  context.__agyNativeBindings = {};
+  editor.setEditorState(state([mention(file('new.txt'))]));
+  await submit();
+  editor.setEditorState(state([text('valid')]));
+  box.getMediaAttachments = () => null;
+  await submit();
+  assert.equal(feedback.length, 7);
+  assert.equal(adapter.pendingEdit, edit);
+  assert.deepEqual(calls, []);
+});
+
+test('Issue #579 failed resend never replaces waiting input and is recoverable only by hand in the right empty composer', async testContext => {
+  const fixture = await inlineEditFixture(testContext);
+  const { adapter, begin, submit, chat, editor, box, calls, state, text, file, mention, content, recovery } = fixture;
+  let fail;
+  chat.sendMessage = payload => new Promise((_, reject) => { calls.push(payload); fail = reject; });
+  const bottom = content();
+  await begin();
+  const edited = state([text('B'), { type: 'linebreak' }, mention(file('new.txt'))]);
+  editor.setEditorState(edited);
+  box.setMediaAttachments([{ uri: 'B.png' }]);
+  await submit();
+  assert.deepEqual(content(), bottom);
+  assert.equal(box.getMediaAttachments()[0].uri, 'bottom.png');
+  const waiting = state([text('bottom plus C')]);
+  editor.setEditorState(waiting);
+  box.setMediaAttachments([...box.getMediaAttachments(), { uri: 'C.png' }]);
+  fail(new Error('send failed'));
+  await new Promise(resolve => setImmediate(resolve));
+  adapter.retryComposerRecoveries();
+  assert.equal(adapter.getSuspendedEdit(chat.cascadeId), null);
+  const stale = recovery();
+  stale.click();
+  assert.match(stale.textContent, /clear the current message/);
+  assert.equal(content(), waiting);
+  assert.deepEqual(box.getMediaAttachments().map(item => item.uri), ['bottom.png', 'C.png']);
+  editor.setEditorState(state([]));
+  stale.click();
+  assert.equal(box.getMediaAttachments().length, 2);
+  box.setMediaAttachments([]);
+  chat.cascadeId = 'another';
+  stale.click();
+  adapter.retryComposerRecoveries();
+  assert.equal(recovery(), null);
+  assert.deepEqual(content(), state([]));
+  chat.cascadeId = 'conv-579';
+  adapter.retryComposerRecoveries();
+  const setMedia = box.setMediaAttachments;
+  box.setMediaAttachments = () => { throw Error('not ready'); };
+  recovery().click();
+  assert.deepEqual(content(), state([]));
+  box.setMediaAttachments = setMedia;
+  recovery().click();
+  assert.equal(recovery(), null);
+  assert.deepEqual(content(), edited);
+  assert.equal(box.getMediaAttachments()[0].uri, 'B.png');
+  assert.equal(calls.length, 2);
+});
+
+test('Issue #579 native send hook keeps multiple rejected edits separate without resending', async testContext => {
+  const { begin, service, chat, editor, box, calls, state, text, content, recovery } = await inlineEditFixture(testContext);
+  for (const value of ['first', 'second']) {
+    await begin();
+    const payload = { cascadeId: chat.cascadeId, items: [{ chunk: { case: 'text', value } }], media: [{ uri: value }] };
+    assert.equal(await service.sendUserCascadeMessage(payload), false);
+    assert.deepEqual(content(), state([text('bottom')]));
+    assert.equal(box.getMediaAttachments()[0].uri, 'bottom.png');
+  }
+  for (const value of ['first', 'second']) {
+    editor.setEditorState(state([]));
+    box.setMediaAttachments([]);
+    recovery().click();
+    assert.deepEqual(content(), state([text(value)]));
+    assert.equal(box.getMediaAttachments()[0].uri, value);
+  }
+  assert.equal(recovery(), null);
+  assert.equal(calls.length, 4);
 });
 
 test('context override reaches the native config resolver and restores the default without mutating base config', () => {
@@ -972,6 +1151,198 @@ test('setSidebarProjectLimit controls per-project visible rows, supports show-al
   adapter.setSidebarProjectLimit(3);
   adapter.dispose();
   assert.equal(context.VWc,nativeFlat);
+});
+
+test('Issue #671: refreshSidebarList falls back to localized/aside sidebar selectors and resets expanded groups when limit changes after init',async t=>{
+  const { JSDOM }=await import('jsdom');
+  const { window }=new JSDOM('<aside></aside><aside role="navigation" aria-label="Barre latérale" data-agy-original-aria-label="Sidebar"><div data-testid="sidebar-navigation-items"></div></aside>');
+  t.after(()=>window.close());
+  const { document }=window;
+  const [decoyAside,sidebarNode]=document.querySelectorAll('aside');
+  const nativeFlat=args=>{
+    const out=[];
+    for(const g of args.groups){
+      out.push({type:'header',id:`header-${g.id}`,label:g.label});
+      const collapsed=args.onlyShowFirstFewConvos?.[g.id]??true;
+      const slice=collapsed?g.items.slice(0,6):g.items;
+      for(const it of slice)out.push({type:'row',id:it.cascadeId,cascadeId:it.cascadeId,isIndented:true,groupId:g.id});
+      if(g.items.length>6)out.push({type:'show-more',id:`show-more-${g.id}`,label:collapsed?`See all (${g.items.length})`:'See less',groupId:g.id,isIndented:true});
+    }
+    return out;
+  };
+  let sidebarState={onlyShowFirstFewConvos:{p1:false},otherFlag:true};
+  let dispatchCount=0;
+  const listFiber={
+    memoizedState:{
+      memoizedState:sidebarState,
+      queue:{
+        dispatch(updater){
+          dispatchCount++;
+          sidebarState=typeof updater==='function'?updater(sidebarState):updater;
+          listFiber.memoizedState.memoizedState=sidebarState;
+        }
+      }
+    }
+  };
+  sidebarNode['__reactFiber$sb']=listFiber;
+  let decoyDispatches=0;
+  const decoyFiber={memoizedState:{memoizedState:sidebarState,queue:{dispatch(){decoyDispatches++;}}}};
+  decoyAside['__reactFiber$decoy']=decoyFiber;
+  const context=vm.createContext({
+    document,
+    __agyNativeBindings:{names:{resolve:'sjc',segment:'Yyc',menu:'lHc',sidebarItems:'VWc'}},
+    VWc:nativeFlat
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js',import.meta.url),'utf8'),context);
+  const adapter=context.__agyNativeAdapter;
+  const groups=[{id:'p1',label:'Proj1',items:Array.from({length:8},(_,i)=>({cascadeId:`c${i}`}))}];
+  const call=()=>context.VWc({groups,groupBy:'project',onlyShowFirstFewConvos:sidebarState.onlyShowFirstFewConvos});
+
+  // 1. Initial hydration preserves existing manual expansion while still refreshing via localized selector
+  adapter.setEnabled(true);
+  adapter.setSidebarProjectLimit(5);
+  assert.equal(dispatchCount,1);
+  assert.deepEqual(JSON.parse(JSON.stringify(sidebarState)),{onlyShowFirstFewConvos:{p1:false},otherFlag:true});
+  assert.equal(call().filter(x=>x.type==='row').length,8);
+
+  // 2. Subsequent user change to a concrete limit resets expanded groups and collapses immediately
+  adapter.setEnabled(true);
+  adapter.setSidebarProjectLimit(2);
+  assert.equal(dispatchCount,2);
+  assert.deepEqual(JSON.parse(JSON.stringify(sidebarState)),{onlyShowFirstFewConvos:{},otherFlag:true});
+  let items=call();
+  assert.equal(items.filter(x=>x.type==='row').length,2);
+  assert.equal(items.at(-1).label,'See all (8)');
+
+  // 3. Switching to show-all (-1) or toggling enabled preserves manual expand state; fallback to aside works too
+  sidebarState={onlyShowFirstFewConvos:{p1:false},otherFlag:true};
+  sidebarNode['__reactFiber$sb'].memoizedState.memoizedState=sidebarState;
+  sidebarNode.removeAttribute('data-agy-original-aria-label');
+  // The root sibling belongs to another panel, outside the sidebar subtree.
+  sidebarNode['__reactFiber$sb']={child:listFiber,sibling:decoyFiber};
+  adapter.setSidebarProjectLimit(-1);
+  assert.equal(dispatchCount,3);
+  assert.equal(decoyDispatches,0);
+  assert.deepEqual(JSON.parse(JSON.stringify(sidebarState)),{onlyShowFirstFewConvos:{p1:false},otherFlag:true});
+
+  adapter.setEnabled(false);
+  adapter.setEnabled(true);
+  assert.deepEqual(JSON.parse(JSON.stringify(sidebarState)),{onlyShowFirstFewConvos:{p1:false},otherFlag:true});
+
+  // 4. Switching back to default (0) resets expanded groups as well
+  adapter.setSidebarProjectLimit(0);
+  assert.deepEqual(JSON.parse(JSON.stringify(sidebarState)),{onlyShowFirstFewConvos:{},otherFlag:true});
+  assert.equal(context.VWc,nativeFlat);
+  adapter.dispose();
+});
+
+test('Issue #800: sidebarProjectLimit re-applies on same value and retries with backoff when sidebar mounts after startup',async t=>{
+  const { JSDOM }=await import('jsdom');
+  const nativeClientCode=readFileSync(new URL('../lib/native-client.js',import.meta.url),'utf8');
+  const nativeFlat=args=>{
+    const out=[];
+    for(const g of args.groups){
+      out.push({type:'header',id:`header-${g.id}`,label:g.label});
+      const collapsed=args.onlyShowFirstFewConvos?.[g.id]??true;
+      const slice=collapsed?g.items.slice(0,6):g.items;
+      for(const it of slice)out.push({type:'row',id:it.cascadeId,cascadeId:it.cascadeId,isIndented:true,groupId:g.id});
+    }
+    return out;
+  };
+  const createHarness=()=>{
+    const { window }=new JSDOM('<div id="app"></div>');
+    t.after(()=>window.close());
+    const { document }=window;
+    let timerId=1;
+    const timers=new Map();
+    const clearedIds=[];
+    const context=vm.createContext({
+      document,
+      setTimeout(fn,ms){const id=timerId++;timers.set(id,{fn,ms});return id;},
+      clearTimeout(id){clearedIds.push(id);timers.delete(id);},
+      __agyNativeBindings:{names:{resolve:'sjc',segment:'Yyc',menu:'lHc',sidebarItems:'VWc'}},
+      VWc:nativeFlat
+    });
+    vm.runInContext(nativeClientCode,context);
+    let sidebarState={onlyShowFirstFewConvos:{p1:false},otherFlag:true};
+    let dispatchCount=0;
+    const mountSidebar=()=>{
+      const aside=document.createElement('aside');
+      aside.setAttribute('role','navigation');
+      aside.setAttribute('aria-label','Sidebar');
+      const listFiber={
+        memoizedState:{
+          memoizedState:sidebarState,
+          queue:{
+            dispatch(updater){
+              dispatchCount++;
+              sidebarState=typeof updater==='function'?updater(sidebarState):updater;
+              listFiber.memoizedState.memoizedState=sidebarState;
+            }
+          }
+        }
+      };
+      aside['__reactFiber$sb']=listFiber;
+      document.getElementById('app').appendChild(aside);
+    };
+    const groups=[{id:'p1',label:'Proj1',items:Array.from({length:5},(_,i)=>({cascadeId:`c${i}`}))}];
+    const call=()=>context.VWc({groups,groupBy:'project',onlyShowFirstFewConvos:{}});
+    return{
+      adapter:context.__agyNativeAdapter,
+      timers,
+      clearedIds,
+      mountSidebar,
+      call,
+      get dispatchCount(){return dispatchCount;},
+      get sidebarState(){return sidebarState;}
+    };
+  };
+
+  // Scenario 1: same-value setSidebarProjectLimit(1) re-applies immediately once sidebar mounts
+  const h1=createHarness();
+  h1.adapter.setEnabled(true);
+  h1.adapter.setSidebarProjectLimit(1);
+  assert.equal(h1.dispatchCount,0);
+  assert.equal(h1.timers.size,1);
+  h1.mountSidebar();
+  h1.adapter.setSidebarProjectLimit(1);
+  assert.equal(h1.dispatchCount,1);
+  assert.equal(h1.timers.size,0);
+  assert.equal(h1.call().filter(x=>x.type==='row').length,1);
+  assert.deepEqual(JSON.parse(JSON.stringify(h1.sidebarState)),{onlyShowFirstFewConvos:{p1:false},otherFlag:true});
+  h1.adapter.dispose();
+
+  // Scenario 2: backoff retry automatically refreshes after delayed mount and stops; dispose clears pending timers
+  const h2=createHarness();
+  h2.adapter.setEnabled(true);
+  h2.adapter.setSidebarProjectLimit(1);
+  assert.equal(h2.dispatchCount,0);
+  assert.equal(h2.timers.size,1);
+  // First retry runs before sidebar mounts -> schedules next backoff timer
+  const [firstId,firstTimer]=[...h2.timers.entries()][0];
+  h2.timers.delete(firstId);
+  firstTimer.fn();
+  assert.equal(h2.dispatchCount,0);
+  assert.equal(h2.timers.size,1);
+  // Sidebar mounts before second retry -> dispatches once, preserves manual expand state, stops retrying
+  h2.mountSidebar();
+  const [secondId,secondTimer]=[...h2.timers.entries()][0];
+  h2.timers.delete(secondId);
+  secondTimer.fn();
+  assert.equal(h2.dispatchCount,1);
+  assert.equal(h2.timers.size,0);
+  assert.deepEqual(JSON.parse(JSON.stringify(h2.sidebarState)),{onlyShowFirstFewConvos:{p1:false},otherFlag:true});
+  h2.adapter.dispose();
+
+  // Scenario 3: dispose clears pending un-fired retry timer
+  const h3=createHarness();
+  h3.adapter.setEnabled(true);
+  h3.adapter.setSidebarProjectLimit(2);
+  assert.equal(h3.timers.size,1);
+  const [pendingId]=[...h3.timers.keys()];
+  h3.adapter.dispose();
+  assert.equal(h3.timers.size,0);
+  assert.ok(h3.clearedIds.includes(pendingId));
 });
 
 test('composerCascadeId resolves nearest conversationId or effectiveCascadeId for side-question and split-pane composers',()=>{
@@ -1347,13 +1718,13 @@ test('inline edit ignores empty popup portals but leaves visible menus and IME k
   const dock = input.parentNode;
   const calls = [];
   const editor = {
-    getEditorState: () => ({ toJSON: () => ({ root: { children: [{ text: editorRoot.textContent }] } }) }),
+    getEditorState: () => ({ toJSON: () => ({ root: { type: 'root', children: [{ type: 'text', text: editorRoot.textContent }] } }) }),
     setEditorState: state => { editorRoot.textContent = state.root.children[0].text; }
   };
   const chat = {
     stepHandler: { revertToIndex: async (_, index) => calls.push(['revert', index]) },
     sendMessage: async payload => calls.push(['send', payload.items[0].chunk.value, payload.resend]),
-    inputBoxRef: { current: { lexicalRef: { current: editor } } }
+    inputBoxRef: { current: { lexicalRef: { current: editor }, getMediaAttachments: () => [] } }
   };
   user.__reactFiber$test = {
     memoizedProps: { cascadeId: 'conversation', metadata: { index: 5 }, step: { items: [{ chunk: { case: 'text', value: 'old' } }] } },
@@ -1409,7 +1780,7 @@ test('inline edit capture-phase Enter and Send click revert and resend directly 
   const hostListeners = new Map();
   let editorText = 'edited initial prompt';
   const editor = {
-    getEditorState: () => ({ toJSON: () => ({ root: { type: 'root', children: [{ type: 'paragraph', children: [{ text: editorText }] }] } }) }),
+    getEditorState: () => ({ toJSON: () => ({ root: { type: 'root', children: [{ type: 'paragraph', children: [{ type: 'text', text: editorText }] }] } }) }),
     setEditorState() {},
     focus() {}
   };
@@ -1590,7 +1961,7 @@ test('inline edit capture-phase Enter and Send click revert and resend directly 
   box.setMediaAttachments = next => { currentMedia = [...next]; };
   const originalSnap = { toJSON: () => ({ root: { type: 'root', children: [{ text: 'unsent original draft' }] } }) };
   let restoredEditorState = null;
-  editor.getEditorState = () => ({ toJSON: () => ({ root: { type: 'root', children: [{ text: editorText }] } }) });
+  editor.getEditorState = () => ({ toJSON: () => ({ root: { type: 'root', children: [{ type: 'text', text: editorText }] } }) });
   editor.setEditorState = next => { restoredEditorState = next; };
   await adapter.beginEdit(element);
   assert.ok(adapter.pendingEdit);
@@ -2111,7 +2482,7 @@ test('capabilities walks the React Fiber ancestor chain once per call', () => {
         email: 'dev@example.com',
         name: 'Dev',
         userTier: { id: 'pro', name: 'Pro' },
-        cascadeModelConfigData: { clientModelConfigs: [{ label: 'Gemini 4 Carbon', modelId: 'gemini-4-carbon' }] }
+        cascadeModelConfigData: { clientModelConfigs: [{ label: 'Gemini 4 Carbon', modelId: 'gemini-carbon' }] }
       }
     }),
     dispatch() {}
@@ -2439,4 +2810,422 @@ test('executionState surfaces active parallel tool and waiting tool even when a 
   assert.equal(waitingExec.live.waiting, true);
   assert.equal(waitingExec.live.toolName, 'run_command');
   assert.equal(waitingExec.live.activeToolName, undefined);
+});
+
+test('executionState ignores only generation errors known to precede the active turn', () => {
+  const slice = {
+    stepsSlice: { startIndex: 0 },
+    stepsInSlice: [
+      { step: { case: 'userInput' }, status: 3 },
+      { step: { case: 'errorMessage' }, status: 3 },
+      { step: { case: 'userInput' }, status: 3 },
+      { step: { case: 'plannerResponse', value: { thinking: 'Working' } }, status: 2 }
+    ]
+  };
+  const state = {
+    conversationId: 'current', status: 2,
+    turns: [{ startStepIndex: 0 }, { startStepIndex: 2 }], trajectorySlice: slice
+  };
+  const value = { cascadeContext: { state: { agentStateProvider: { getState: () => state } } } };
+  const element = { '__reactFiber$fixture': { tag: 10, type: {}, memoizedProps: { value }, return: null } };
+  const context = vm.createContext({ document: { querySelector: () => element, querySelectorAll: () => [element] } });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const errorFor = stepIndices => {
+    slice.generatorMetadatasInSlice = [{ stepIndices, error: 'HTTP 429' }];
+    const { live } = context.__agyNativeAdapter.executionState('current');
+    assert.equal(live.hasThinking, true);
+    return live.genError;
+  };
+  assert.equal(errorFor([0, 1]), '');
+  assert.equal(errorFor([1, 2]), 'HTTP 429');
+  assert.equal(errorFor([]), 'HTTP 429');
+  assert.equal(errorFor(undefined), 'HTTP 429');
+});
+
+test('executionState handles turnHasLiveStep, modifiedResponse, latestExecutorTerminationReason, and staleNotFullyIdle suppression', () => {
+  const summaries = {
+    'main-conv': {
+      status: 1,
+      notFullyIdle: true,
+      hasRunningSubagents: true,
+      latestExecutorTerminationReason: 4,
+      terminationReason: 0,
+      lastModifiedTime: { seconds: 1700001000 }
+    },
+    'sub-done': {
+      parentConversationId: 'main-conv',
+      status: 1,
+      terminationReason: 2,
+      lastModifiedTime: { seconds: 1700000800 }
+    },
+    'other-terminal': {
+      status: 1,
+      notFullyIdle: true,
+      latestExecutorTerminationReason: 2,
+      lastModifiedTime: { seconds: 1700001000 }
+    }
+  };
+  let agentState = {
+    conversationId: 'main-conv',
+    status: 1,
+    executorMetadata: { terminationReason: 0 },
+    turns: [{ startStepIndex: 0 }, { startStepIndex: 2 }],
+    trajectorySlice: {
+      stepsSlice: { startIndex: 0 },
+      stepsInSlice: [
+        { step: { case: 'userInput', value: {} }, status: 3 },
+        // Historical run_command in a prior turn (even if status=2) must not block staleNotFullyIdle.
+        { step: { case: 'runCommand', value: {} }, status: 2, metadata: { toolCall: { name: 'run_command' } } },
+        { step: { case: 'userInput', value: {} }, status: 3 },
+        // Completed tool step (status=3) in the current turn is not a live step.
+        { step: { case: 'runCommand', value: {} }, status: 3, metadata: { toolCall: { name: 'run_command' } } },
+        // Empty response with non-empty modifiedResponse still counts as a completed reply.
+        { step: { case: 'plannerResponse', value: { response: '', modifiedResponse: 'All done.' } }, status: 3 }
+      ]
+    }
+  };
+  const reduxStore = {
+    getState: () => ({ trajectorySummaries: { summaries } }),
+    dispatch() {}
+  };
+  const rootEl = {
+    '__reactFiber$stale': {
+      tag: 10,
+      type: {},
+      memoizedProps: { value: { store: reduxStore } },
+      return: {
+        tag: 10,
+        type: {},
+        memoizedProps: { value: { cascadeContext: { state: { agentStateProvider: { getState: () => agentState } } } } },
+        return: null
+      }
+    }
+  };
+  const context = vm.createContext({
+    location: { pathname: '/c/main-conv' },
+    document: { querySelector: () => rootEl, querySelectorAll: () => [rootEl] }
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+
+  // 1. Completed turn with modifiedResponse and only done subagents suppresses stale notFullyIdle.
+  const suppressed = JSON.parse(JSON.stringify(adapter.executionState('main-conv')));
+  assert.equal(suppressed.staleNotFullyIdle, true);
+  assert.equal(suppressed.notFullyIdle, undefined);
+  assert.equal(suppressed.live.hasResponse, true);
+  assert.equal(suppressed.terminationReason, 4, 'Falls back from 0 to summary.latestExecutorTerminationReason');
+  assert.deepEqual([...adapter.runningConversationIds()], [], 'Suppresses staleNotFullyIdle and terminal latestExecutorTerminationReason');
+  assert.deepEqual(JSON.parse(JSON.stringify(adapter.runningConversations())), []);
+  assert.equal(adapter.activeChildStatusMap(['main-conv'], 'main-conv').has('main-conv'), false);
+
+  // 2. Non-zero executorMetadata.terminationReason takes precedence over summary fallback.
+  agentState = { ...agentState, executorMetadata: { terminationReason: 2 } };
+  assert.equal(adapter.executionState('main-conv').terminationReason, 2);
+
+  // 3. Whitespace-only modifiedResponse falls back to response text.
+  agentState = {
+    ...agentState,
+    executorMetadata: { terminationReason: 0 },
+    trajectorySlice: {
+      stepsSlice: { startIndex: 0 },
+      stepsInSlice: [
+        { step: { case: 'userInput', value: {} }, status: 3 },
+        { step: { case: 'plannerResponse', value: { response: 'Plain response', modifiedResponse: '   ' } }, status: 3 }
+      ]
+    },
+    turns: [{ startStepIndex: 0 }]
+  };
+  const fallbackResp = JSON.parse(JSON.stringify(adapter.executionState('main-conv')));
+  assert.equal(fallbackResp.live.hasResponse, true);
+  assert.equal(fallbackResp.staleNotFullyIdle, true);
+
+  // 4. Current-turn step with status=2 (RUNNING) blocks staleNotFullyIdle.
+  agentState = {
+    ...agentState,
+    trajectorySlice: {
+      stepsSlice: { startIndex: 0 },
+      stepsInSlice: [
+        { step: { case: 'userInput', value: {} }, status: 3 },
+        { step: { case: 'runCommand', value: {} }, status: 2, metadata: { toolCall: { name: 'run_command' } } },
+        { step: { case: 'plannerResponse', value: { response: 'Running command...' } }, status: 3 }
+      ]
+    }
+  };
+  const liveRunning = JSON.parse(JSON.stringify(adapter.executionState('main-conv')));
+  assert.equal(liveRunning.staleNotFullyIdle, undefined);
+  assert.equal(liveRunning.notFullyIdle, true);
+  assert.ok(adapter.runningConversationIds().includes('main-conv'));
+
+  // 5. Current-turn step with status=9 (WAITING) blocks staleNotFullyIdle.
+  agentState = {
+    ...agentState,
+    trajectorySlice: {
+      stepsSlice: { startIndex: 0 },
+      stepsInSlice: [
+        { step: { case: 'userInput', value: {} }, status: 3 },
+        { step: { case: 'runCommand', value: {} }, status: 9, metadata: { toolCall: { name: 'run_command' } } },
+        { step: { case: 'plannerResponse', value: { response: 'Waiting for approval' } }, status: 3 }
+      ]
+    }
+  };
+  const liveWaiting = JSON.parse(JSON.stringify(adapter.executionState('main-conv')));
+  assert.equal(liveWaiting.staleNotFullyIdle, undefined);
+  assert.equal(liveWaiting.notFullyIdle, true);
+  assert.equal(liveWaiting.live.waiting, true);
+});
+
+test('collectActiveChildren, runningConversationIds, and activeChildStatusMap filter single-level and nested zombie subagents without killing valid active tasks', () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const summaries = {
+    // Root with a single-level zombie (parent moved on by >= 60s) and a stale notFullyIdle flag
+    'root-single': {
+      status: 1,
+      notFullyIdle: false,
+      lastModifiedTime: { seconds: nowSec - 10 }
+    },
+    'sub-zombie-moved': {
+      parentConversationId: 'root-single',
+      nestingDepth: 1,
+      status: 1,
+      notFullyIdle: true,
+      lastModifiedTime: { seconds: nowSec - 120 }
+    },
+    // Root with a two-level nested zombie chain (both idle + notFullyIdle, finished close together while root moved on)
+    'root-nested-moved': {
+      status: 1,
+      notFullyIdle: false,
+      lastModifiedTime: { seconds: nowSec - 5 }
+    },
+    'sub-mid-moved': {
+      parentConversationId: 'root-nested-moved',
+      nestingDepth: 1,
+      status: 1,
+      notFullyIdle: true,
+      lastModifiedTime: { seconds: nowSec - 180 }
+    },
+    'sub-leaf-moved': {
+      parentConversationId: 'sub-mid-moved',
+      nestingDepth: 2,
+      status: 1,
+      notFullyIdle: true,
+      lastModifiedTime: { seconds: nowSec - 185 }
+    },
+    // Root with a two-level nested zombie chain via longIdle (>= 600s) even when root timestamp matches
+    'root-nested-long': {
+      status: 1,
+      notFullyIdle: false,
+      lastModifiedTime: { seconds: nowSec - 900 }
+    },
+    'sub-mid-long': {
+      parentConversationId: 'root-nested-long',
+      nestingDepth: 1,
+      status: 1,
+      notFullyIdle: true,
+      lastModifiedTime: { seconds: nowSec - 900 }
+    },
+    'sub-leaf-long': {
+      parentConversationId: 'sub-mid-long',
+      nestingDepth: 2,
+      status: 1,
+      notFullyIdle: true,
+      lastModifiedTime: { seconds: nowSec - 905 }
+    },
+    // Active two-level chain: leaf is genuinely running (status=2) -> must keep leaf, mid, and root active
+    'root-live-nested': {
+      status: 1,
+      notFullyIdle: false,
+      lastModifiedTime: { seconds: nowSec - 5 }
+    },
+    'sub-mid-live': {
+      parentConversationId: 'root-live-nested',
+      nestingDepth: 1,
+      status: 1,
+      notFullyIdle: true,
+      lastModifiedTime: { seconds: nowSec - 1200 }
+    },
+    'sub-leaf-live': {
+      parentConversationId: 'sub-mid-live',
+      nestingDepth: 2,
+      status: 2,
+      lastModifiedTime: { seconds: nowSec - 1200 }
+    },
+    // Fresh idle child with notFullyIdle below thresholds (< 60s behind parent, < 600s idle) must NOT be killed
+    'root-fresh': {
+      status: 1,
+      notFullyIdle: false,
+      lastModifiedTime: { seconds: nowSec - 10 }
+    },
+    'sub-fresh': {
+      parentConversationId: 'root-fresh',
+      nestingDepth: 1,
+      status: 1,
+      notFullyIdle: true,
+      lastModifiedTime: { seconds: nowSec - 35 }
+    },
+    // Missing or invalid timestamps must NOT cause false zombie pruning
+    'root-no-ts': {
+      status: 1,
+      notFullyIdle: false,
+      lastModifiedTime: { seconds: nowSec - 10 }
+    },
+    'sub-no-ts': {
+      parentConversationId: 'root-no-ts',
+      nestingDepth: 1,
+      status: 1,
+      notFullyIdle: true
+    },
+    'sub-bad-ts': {
+      parentConversationId: 'root-no-ts',
+      nestingDepth: 1,
+      status: 1,
+      notFullyIdle: true,
+      lastModifiedTime: { seconds: 'not-a-number' }
+    },
+    // Genuinely active top-level conversation must remain in runningConversationIds
+    'root-running': {
+      status: 2,
+      lastModifiedTime: { seconds: nowSec - 2 }
+    }
+  };
+
+  const reduxStore = {
+    getState: () => ({ trajectorySummaries: { summaries } }),
+    dispatch() {}
+  };
+  const rootEl = {
+    '__reactFiber$zombie': {
+      tag: 10,
+      type: {},
+      memoizedProps: { value: { store: reduxStore } },
+      return: null
+    }
+  };
+  const context = vm.createContext({
+    location: { pathname: '/c/root-single' },
+    document: { querySelector: () => rootEl, querySelectorAll: () => [] }
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+
+  // Non-mock integration assertions on runningConversationIds()
+  const runningIds = new Set(adapter.runningConversationIds());
+  for (const zombieId of [
+    'sub-zombie-moved', 'root-single',
+    'sub-mid-moved', 'sub-leaf-moved', 'root-nested-moved',
+    'sub-mid-long', 'sub-leaf-long', 'root-nested-long'
+  ]) {
+    assert.equal(runningIds.has(zombieId), false, `runningConversationIds() must not leak zombie/idle ID ${zombieId}`);
+  }
+  for (const activeId of [
+    'root-running',
+    'sub-leaf-live', 'sub-mid-live', 'root-live-nested',
+    'sub-fresh', 'root-fresh',
+    'sub-no-ts', 'sub-bad-ts', 'root-no-ts'
+  ]) {
+    assert.equal(runningIds.has(activeId), true, `runningConversationIds() must preserve genuinely active ID ${activeId}`);
+  }
+
+  // Verify subagents() marks pruned zombies as 'done' and preserves valid active subagents
+  const nestedMovedSubs = Object.fromEntries(adapter.subagents('root-nested-moved').map(s => [s.id, s.status]));
+  assert.deepEqual(nestedMovedSubs, { 'sub-mid-moved': 'done', 'sub-leaf-moved': 'done' });
+  const nestedLongSubs = Object.fromEntries(adapter.subagents('root-nested-long').map(s => [s.id, s.status]));
+  assert.deepEqual(nestedLongSubs, { 'sub-mid-long': 'done', 'sub-leaf-long': 'done' });
+  const liveNestedSubs = Object.fromEntries(adapter.subagents('root-live-nested').map(s => [s.id, s.status]));
+  assert.deepEqual(liveNestedSubs, { 'sub-mid-live': 'running', 'sub-leaf-live': 'running' });
+
+  // Verify activeChildStatusMap() agrees with runningConversationIds()
+  const childMap = adapter.activeChildStatusMap(['root-single', 'root-nested-moved', 'root-live-nested'], 'root-single');
+  assert.equal(childMap.has('sub-zombie-moved'), false);
+  assert.equal(childMap.has('sub-mid-moved'), false);
+  assert.equal(childMap.has('sub-leaf-moved'), false);
+  assert.equal(childMap.has('sub-mid-long'), false);
+  assert.equal(childMap.has('sub-leaf-long'), false);
+  assert.equal(childMap.get('sub-leaf-live'), 'running');
+  assert.equal(childMap.get('sub-mid-live'), 'running');
+  assert.equal(childMap.get('root-running'), 'running');
+
+  adapter.dispose();
+});
+
+test('Antigravity 2.42+/2.43.0 official i18n: readLiveAgentState and refreshSidebarList work without English aria-labels', async t => {
+  const { JSDOM } = await import('jsdom');
+  const { window } = new JSDOM(`
+    <div role="navigation" aria-label="边栏" class="h-full w-full flex flex-col pb-2 bg-sidebar">
+      <div data-testid="sidebar-navigation-items"><a href="/customizations">插件</a></div>
+    </div>
+    <div data-testid="conversation-view">
+      <div data-testid="agent-input-box">
+        <div role="textbox" aria-label="消息输入框"></div>
+      </div>
+    </div>
+  `);
+  t.after(() => window.close());
+  const { document } = window;
+  const navDiv = document.querySelector('[role="navigation"]');
+  const inputBox = document.querySelector('[data-testid="agent-input-box"]');
+
+  let sidebarState = { onlyShowFirstFewConvos: { p1: false } };
+  let dispatchCount = 0;
+  navDiv['__reactFiber$sb'] = {
+    memoizedState: {
+      memoizedState: sidebarState,
+      queue: {
+        dispatch(updater) {
+          dispatchCount++;
+          sidebarState = typeof updater === 'function' ? updater(sidebarState) : updater;
+          navDiv['__reactFiber$sb'].memoizedState.memoizedState = sidebarState;
+        }
+      }
+    }
+  };
+
+  const liveAgentState = {
+    conversationId: 'conv-zh-243',
+    status: 2,
+    turns: [{ startStepIndex: 0 }],
+    trajectorySlice: {
+      stepsSlice: { startIndex: 0 },
+      stepsInSlice: [
+        { status: 3, step: { case: 'userInput', value: { userResponse: 'hi' } } },
+        { status: 2, step: { case: 'runCommand', value: {} }, metadata: { toolCall: { name: 'run_command' } } }
+      ]
+    }
+  };
+  inputBox['__reactFiber$input'] = {
+    return: {
+      tag: 10,
+      memoizedProps: {
+        value: {
+          cascadeContext: {
+            state: {
+              agentStateProvider: { getState: () => liveAgentState }
+            }
+          }
+        }
+      },
+      return: null
+    }
+  };
+
+  const nativeFlat = args => args.groups;
+  const context = vm.createContext({
+    document,
+    location: { pathname: '/c/conv-zh-243' },
+    __agyNativeBindings: { names: { resolve: 'sjc', segment: 'Yyc', menu: 'lHc', sidebarItems: 's0d' } },
+    s0d: nativeFlat
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+
+  // 1. executionState finds live state via [data-testid="agent-input-box"] even when aria-label is localized ("消息输入框")
+  const exec = adapter.executionState('conv-zh-243');
+  assert.equal(exec?.conversationId, 'conv-zh-243');
+  assert.equal(exec?.status, 2);
+
+  // 2. refreshSidebarList finds <div role="navigation" class="... bg-sidebar"> via sidebar-navigation-items closest()
+  adapter.setEnabled(true);
+  adapter.setSidebarProjectLimit(3);
+  assert.equal(dispatchCount, 1);
+
+  adapter.dispose();
 });
